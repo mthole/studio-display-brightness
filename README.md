@@ -190,8 +190,9 @@ display, Windows wants to own brightness completely, and an app that also sets i
 the way. Thanks to LitteRabbit-37 for Studio Brightness++, whose notes on the display's
 USB protocol made this possible, and to FluorescentHallucinogen for suggesting the split.
 
-Nearly all of the code was written by [Claude](https://claude.com/claude-code), working
-on the PC with me.
+Built with [Claude](https://claude.com/claude-code), working together on the PC. I set the
+direction, made the design calls and did the testing; Claude wrote the code and did the
+reverse engineering.
 
 ## Licence
 
