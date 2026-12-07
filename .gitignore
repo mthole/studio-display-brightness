@@ -1,0 +1,7 @@
+# relay build output (build.ps1)
+bin/
+obj/
+
+# driver build output and the exported test certificate (driver/build-driver.ps1)
+driver/out/
+driver/SbppMonFilter/x64/
