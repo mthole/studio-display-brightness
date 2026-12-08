@@ -57,7 +57,9 @@
     <ClCompile Include="SbppMonFilter.c" />
   </ItemGroup>
   <ItemGroup>
-    <Inf Include="SbppMonFilter.inf" />
+    <!-- build-driver-nuget.ps1 passes StampInfInBuild=false and stamps the INF itself:
+         the NuGet kit does not put stampinf.exe where the build looks for it. -->
+    <Inf Include="SbppMonFilter.inf" Condition="'$(StampInfInBuild)' != 'false'" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

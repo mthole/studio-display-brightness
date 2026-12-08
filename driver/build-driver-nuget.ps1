@@ -51,16 +51,14 @@ if (-not $msbuild) {
 }
 if (-not $msbuild) { throw 'MSBuild not found. Install Visual Studio 2022 or its Build Tools with the C++ workload.' }
 Write-Host "building $Configuration|x64 with $msbuild"
-& $msbuild $proj /nologo /t:Rebuild "/p:Configuration=$Configuration" /p:Platform=x64 /v:minimal /fl "/flp:logfile=$log;verbosity=normal"
+# StampInfInBuild=false: the kit packages do not put stampinf.exe where the build looks for
+# it, so the INF is stamped below instead (step 3b). The EWDK route lets the build do it.
+& $msbuild $proj /nologo /t:Rebuild "/p:Configuration=$Configuration" /p:Platform=x64 /p:StampInfInBuild=false /v:minimal /fl "/flp:logfile=$log;verbosity=normal"
 if ($LASTEXITCODE -ne 0) { throw "msbuild failed (exit $LASTEXITCODE) - see $log" }
 
-# The stamped INF is the one whose $KMDFVERSION$ placeholder was replaced.
 $buildDir = Join-Path $projDir "x64\$Configuration"
 $sys = Get-ChildItem $buildDir -Recurse -Filter 'SbppMonFilter.sys' | Select-Object -First 1
-$inf = Get-ChildItem $buildDir -Recurse -Filter 'SbppMonFilter.inf' |
-       Where-Object { (Get-Content $_.FullName -Raw) -notmatch '\$KMDFVERSION\$' } | Select-Object -First 1
 if (-not $sys) { throw "SbppMonFilter.sys not found under $buildDir" }
-if (-not $inf) { throw "stamped SbppMonFilter.inf not found under $buildDir" }
 
 # --- 3. Kit tools ----------------------------------------------------------------
 function Find-KitTool([string]$name) {
@@ -72,14 +70,34 @@ function Find-KitTool([string]$name) {
 $inf2cat  = Find-KitTool 'Inf2Cat.exe'
 $infverif = Find-KitTool 'InfVerif.exe'
 
-# --- 4. Check the INF, lay out the unsigned package --------------------------------
-& $infverif /v $inf.FullName | Out-Host
-if ($LASTEXITCODE -ne 0) { throw "InfVerif failed on the stamped INF (exit $LASTEXITCODE)" }
+# --- 3b. Stamp the INF -----------------------------------------------------------
+# What stampinf does for this INF in the EWDK build: the KMDF version the project names,
+# and DriverVer with today's date and the project's version.
+$projText = Get-Content $proj -Raw
+if ($projText -notmatch '<KMDF_VERSION_MAJOR>(\d+)</KMDF_VERSION_MAJOR>') { throw 'KMDF_VERSION_MAJOR not found in the project' }
+$kmdf = $Matches[1]
+if ($projText -notmatch '<KMDF_VERSION_MINOR>(\d+)</KMDF_VERSION_MINOR>') { throw 'KMDF_VERSION_MINOR not found in the project' }
+$kmdf = "$kmdf.$($Matches[1])"
+if ($projText -notmatch '<TimeStamp>([\d.]+)</TimeStamp>') { throw 'the INF TimeStamp (driver version) was not found in the project' }
+$version = $Matches[1]
+$date    = (Get-Date).ToString('MM/dd/yyyy', [Globalization.CultureInfo]::InvariantCulture)
 
+$infText = Get-Content (Join-Path $projDir 'SbppMonFilter.inf') -Raw
+if ($infText -notmatch '\$KMDFVERSION\$') { throw 'the source INF has no $KMDFVERSION$ placeholder' }
+$infText = $infText.Replace('$KMDFVERSION$', $kmdf)
+$infText = [regex]::Replace($infText, '(?m)^DriverVer\s*=.*$', "DriverVer = $date,$version")
+$infText = ($infText -replace "`r?`n", "`r`n").TrimEnd() + "`r`n"
+Write-Host "INF stamped: KMDF $kmdf, DriverVer $date,$version"
+
+# --- 4. Lay out the unsigned package, check the INF --------------------------------
 if (Test-Path $raw) { Get-ChildItem $raw -File | ForEach-Object { [IO.File]::Delete($_.FullName) } }
 New-Item -ItemType Directory -Force -Path $raw | Out-Null
 Copy-Item $sys.FullName (Join-Path $raw 'SbppMonFilter.sys')
-Copy-Item $inf.FullName (Join-Path $raw 'SbppMonFilter.inf')
+$inf = Join-Path $raw 'SbppMonFilter.inf'
+[IO.File]::WriteAllText($inf, $infText, [Text.Encoding]::ASCII)
+
+& $infverif /v $inf | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "InfVerif failed on the stamped INF (exit $LASTEXITCODE)" }
 & $inf2cat /driver:$raw /os:10_X64 /uselocaltime | Out-Host
 if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed (exit $LASTEXITCODE)" }
 
