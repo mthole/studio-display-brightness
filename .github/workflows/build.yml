@@ -1,0 +1,55 @@
+name: build
+
+# Builds the relay and the driver from source on every push and pull request, and attaches
+# the release package (the same zip tools/make-release.ps1 makes) to the run. Nothing is
+# signed here and no secrets are used: the package ships the driver unsigned, and its
+# installer signs on the user's own PC. Releases are published by hand from a run's package.
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: microsoft/setup-msbuild@v3
+
+      - uses: NuGet/setup-nuget@v3
+
+      - name: Build the relay
+        shell: pwsh
+        run: ./build.ps1
+
+      - name: Build the driver (kit from NuGet, unsigned)
+        shell: pwsh
+        run: ./driver/build-driver-nuget.ps1
+
+      - name: Assemble the release package
+        shell: pwsh
+        run: |
+          ./tools/make-release.ps1 -SkipBuild
+          $zip = Get-ChildItem dist -Filter '*.zip' | Select-Object -First 1
+          $hash = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash
+          "### Release package`n`n``$($zip.Name)`` $($zip.Length) bytes`n`nSHA-256 ``$hash```n`nBuilt from $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Keep the build log if the driver build failed
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: msbuild-log
+          path: driver/out/msbuild-nuget.log
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: studio-display-brightness
+          path: dist/*.zip
+          if-no-files-found: error

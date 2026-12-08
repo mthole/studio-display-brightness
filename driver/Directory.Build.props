@@ -1,0 +1,18 @@
+<Project>
+  <!--
+    Lets the driver build with the Windows SDK and driver kit from NuGet packages instead of
+    the EWDK ISO. build-driver-nuget.ps1 restores them into driver\packages; when that folder
+    has them, they are imported here, before the C++ defaults. With no packages restored,
+    nothing is imported and the EWDK build (build-driver.ps1) is unaffected.
+  -->
+  <PropertyGroup>
+    <KitVersion Condition="'$(KitVersion)' == ''">10.0.28000.1839</KitVersion>
+    <KitPackages>$(MSBuildThisFileDirectory)packages\</KitPackages>
+    <KitWdkProps>$(KitPackages)Microsoft.Windows.WDK.x64.$(KitVersion)\build\native\Microsoft.Windows.WDK.x64.props</KitWdkProps>
+    <KitSdkArchProps>$(KitPackages)Microsoft.Windows.SDK.CPP.x64.$(KitVersion)\build\native\Microsoft.Windows.SDK.cpp.x64.props</KitSdkArchProps>
+    <KitSdkProps>$(KitPackages)Microsoft.Windows.SDK.CPP.$(KitVersion)\build\native\Microsoft.Windows.SDK.cpp.props</KitSdkProps>
+  </PropertyGroup>
+  <Import Project="$(KitWdkProps)" Condition="'$(Platform)' == 'x64' and Exists('$(KitWdkProps)')" />
+  <Import Project="$(KitSdkArchProps)" Condition="'$(Platform)' == 'x64' and Exists('$(KitSdkArchProps)')" />
+  <Import Project="$(KitSdkProps)" Condition="Exists('$(KitSdkProps)')" />
+</Project>

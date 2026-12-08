@@ -8,3 +8,6 @@ driver/SbppMonFilter/x64/
 
 # release packages (tools/make-release.ps1) and the signed copy the installer makes
 dist/
+
+# driver kit restored from NuGet (driver/build-driver-nuget.ps1)
+driver/packages/
