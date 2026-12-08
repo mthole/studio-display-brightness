@@ -186,11 +186,13 @@ Logi Options+.
 - Both sliders, fast drags included.
 - MX Keys brightness keys through Logi Options+, including holds and quick reversals.
 - Windows' automatic brightness, following the room's light.
-- The driver has been through reboots, with Studio Brightness++ as its client.
+- Uninstalling and installing with the 0.4.0 release package, built by GitHub Actions.
+- An earlier build of the driver has been through reboots, with Studio Brightness++ as its
+  client.
 
-Not tested: installing from the release package end to end (its signing step is checked;
-the install has only been done from source), any other display model, more than one Studio Display, a laptop, the relay
-across sleep or a reboot, keyboards that send standard brightness keys, and
+Not tested: any other display model, more than one Studio Display, a laptop, the 0.4.0
+build or the relay across sleep or a reboot, a PC with no signing certificate from an
+earlier install, keyboards that send standard brightness keys, and
 `light-sensor.ps1 -Action Revert`.
 
 ## Limits
