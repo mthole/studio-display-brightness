@@ -53,7 +53,9 @@ if (-not $msbuild) { throw 'MSBuild not found. Install Visual Studio 2022 or its
 Write-Host "building $Configuration|x64 with $msbuild"
 # StampInfInBuild=false: the kit packages do not put stampinf.exe where the build looks for
 # it, so the INF is stamped below instead (step 3b). The EWDK route lets the build do it.
-& $msbuild $proj /nologo /t:Rebuild "/p:Configuration=$Configuration" /p:Platform=x64 /p:StampInfInBuild=false /v:minimal /fl "/flp:logfile=$log;verbosity=normal"
+# ApiValidator_Enable=false: the packages also lack ApiValidator.exe, the post-build check that
+# a Universal driver only calls allowed APIs. The EWDK route still runs it.
+& $msbuild $proj /nologo /t:Rebuild "/p:Configuration=$Configuration" /p:Platform=x64 /p:StampInfInBuild=false /p:ApiValidator_Enable=false /v:minimal /fl "/flp:logfile=$log;verbosity=normal"
 if ($LASTEXITCODE -ne 0) { throw "msbuild failed (exit $LASTEXITCODE) - see $log" }
 
 $buildDir = Join-Path $projDir "x64\$Configuration"
