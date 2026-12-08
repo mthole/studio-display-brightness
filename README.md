@@ -62,14 +62,31 @@ changes every time. The relay watches that setting and applies what the service 
   No other model is matched.
 - A **desktop PC**. On a laptop this would compete with the built-in screen.
 - **Windows 11, x64**, with **Secure Boot off** and test-signing mode on.
-- To build: Visual Studio 2022 with the C++ tools (relay), and the
+- To build from source: Visual Studio 2022 with the C++ tools (relay), and the
   [Enterprise WDK](https://learn.microsoft.com/windows-hardware/drivers/download-the-wdk)
-  ISO (driver).
-- PowerShell 7 (`pwsh`) for the scripts.
+  ISO (driver). The release package needs neither.
 
 ## Install
 
 Read [What it costs](#what-it-costs) first, in particular the uninstall order.
+
+### From a release
+
+The [release package](https://github.com/mthole/studio-display-brightness/releases) has the
+relay and the driver already built, so there is nothing to compile.
+
+1. Turn Secure Boot off in your PC's firmware settings. If the drive uses BitLocker, have
+   your recovery key to hand first.
+2. In an elevated prompt, run `bcdedit /set testsigning on`, then reboot.
+3. Extract the whole zip to a folder you will keep, and double-click `install.cmd`.
+   It asks for administrator rights once.
+
+The driver in the package is not signed. The installer makes a certificate on your own PC
+and signs the driver with it there, so no certificate from this project is ever added to
+your machine. `install.ps1` is short and says what each step does; read it first if you
+like. To remove everything, double-click `uninstall.cmd`.
+
+### From source
 
 ```powershell
 # 1. Build and test-sign the driver (not elevated). Looks for Downloads\EWDK*.iso.
@@ -154,7 +171,8 @@ Logi Options+.
 - Windows' automatic brightness, following the room's light.
 - The driver has been through reboots, with Studio Brightness++ as its client.
 
-Not tested: any other display model, more than one Studio Display, a laptop, the relay
+Not tested: installing from the release package end to end (its signing step is checked;
+the install has only been done from source), any other display model, more than one Studio Display, a laptop, the relay
 across sleep or a reboot, keyboards that send standard brightness keys, and
 `light-sensor.ps1 -Action Revert`.
 

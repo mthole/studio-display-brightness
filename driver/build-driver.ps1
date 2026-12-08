@@ -18,6 +18,9 @@
 param(
   [ValidateSet('Release','Debug')]
   [string]$Configuration = 'Release',
+  # Also write out\unsigned\SbppMonFilter: the same .sys and .inf with a catalog, none of
+  # them signed. tools\make-release.ps1 ships that; the user's PC signs it at install.
+  [switch]$Unsigned,
   # The Enterprise WDK ISO (https://learn.microsoft.com/windows-hardware/drivers/download-the-wdk);
   # default: the newest EWDK*.iso in Downloads.
   [string]$EwdkIso = (Get-ChildItem (Join-Path $env:USERPROFILE 'Downloads') -Filter 'EWDK*.iso' -EA SilentlyContinue |
@@ -85,6 +88,20 @@ if (Test-Path $pkg) { Get-ChildItem $pkg -File | ForEach-Object { [IO.File]::Del
 New-Item -ItemType Directory -Force -Path $pkg | Out-Null
 Copy-Item $sys.FullName (Join-Path $pkg 'SbppMonFilter.sys')
 Copy-Item $inf.FullName (Join-Path $pkg 'SbppMonFilter.inf')
+
+# --- 2b. Unsigned package, for releases ---------------------------------------
+# The catalog records each file's Authenticode hash, which leaves the signature out, so a
+# catalog made over the unsigned .sys still matches once that .sys is signed elsewhere.
+if ($Unsigned) {
+  $raw = Join-Path $out 'unsigned\SbppMonFilter'
+  if (Test-Path $raw) { Get-ChildItem $raw -File | ForEach-Object { [IO.File]::Delete($_.FullName) } }
+  New-Item -ItemType Directory -Force -Path $raw | Out-Null
+  Copy-Item $sys.FullName (Join-Path $raw 'SbppMonFilter.sys')
+  Copy-Item $inf.FullName (Join-Path $raw 'SbppMonFilter.inf')
+  & $inf2cat /driver:$raw /os:10_X64 /uselocaltime | Out-Host
+  if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed on the unsigned package" }
+  Write-Host "unsigned package: $raw"
+}
 
 # --- 3. Test certificate -----------------------------------------------------
 $cert = Get-ChildItem Cert:\CurrentUser\My |
