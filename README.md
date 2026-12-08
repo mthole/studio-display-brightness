@@ -119,11 +119,15 @@ it can.
 
 If you have installed Apple's `AppleDisplayNull64.inf` (Boot Camp, or for
 Studio Brightness++), that file claims the sensor and hands it to apps as raw data, which
-hides it from Windows. To give it back to Windows, elevated:
+hides it from Windows. To give it back to Windows, in an elevated PowerShell, from the
+repo or the extracted package:
 
 ```powershell
-pwsh -File scripts\light-sensor.ps1 -Action Switch    # -Action Revert puts Apple's file back
+.\scripts\light-sensor.ps1 -Action Switch    # -Action Revert puts Apple's file back
 ```
+
+If PowerShell refuses to run the script, start it as
+`powershell -ExecutionPolicy Bypass -File scripts\light-sensor.ps1 -Action Switch`.
 
 The sensor can go to Windows or to apps, not both.
 
@@ -131,8 +135,15 @@ The sensor can go to Windows or to apps, not both.
 
 **Uninstall the driver before turning test-signing off.** With test-signing off, Windows
 refuses to load the test-signed driver, and a filter that fails to load takes the
-monitor's device entry down with it. The picture should survive, but color profiles and
-HDR settings hang off that entry.
+monitor's device entry down with it. The picture should survive, but color profiles hang
+off that entry.
+
+If you installed from a release, double-click `uninstall.cmd` in the folder you extracted.
+It removes the relay and, after one administrator prompt, the driver and the certificate's
+trust. Then, in an elevated prompt, run `bcdedit /set testsigning off`, reboot, and turn
+Secure Boot back on.
+
+If you installed from source:
 
 ```powershell
 pwsh -File scripts\uninstall-relay.ps1                   # not elevated
