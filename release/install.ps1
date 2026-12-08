@@ -134,7 +134,8 @@ if ($p.ExitCode -ne 0) {
 
 # --- 5. Relay -------------------------------------------------------------------
 Step 5 'Installing the relay for your account'
-& (Join-Path $root 'scripts\install-relay.ps1') | ForEach-Object { Write-Host ("    {0}" -f $_) }
+# The relay's status arrives as one multi-line string: split it so every line is indented.
+& (Join-Path $root 'scripts\install-relay.ps1') | ForEach-Object { "$_" -split "`r?`n" } | ForEach-Object { Write-Host ("    {0}" -f $_) }
 
 # --- 6. Result ------------------------------------------------------------------
 Step 6 'Result'

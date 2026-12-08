@@ -34,7 +34,7 @@ function Step([int]$n, [string]$text) {
 }
 
 Step 1 'Removing the relay'
-& (Join-Path $root 'scripts\uninstall-relay.ps1') | ForEach-Object { Write-Host ("    {0}" -f $_) }
+& (Join-Path $root 'scripts\uninstall-relay.ps1') | ForEach-Object { "$_" -split "`r?`n" } | ForEach-Object { Write-Host ("    {0}" -f $_) }
 
 Step 2 'Removing the driver (Windows will ask for administrator rights)'
 $shell = (Get-Process -Id $PID).Path
