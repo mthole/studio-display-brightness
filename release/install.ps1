@@ -142,4 +142,4 @@ Step 6 'Result'
 & (Join-Path $root 'driver\driver-status.ps1')
 Write-Host ''
 Write-Host 'Done. Settings > System > Display should now show a Brightness slider for the display.'
-Write-Host 'To remove everything, run uninstall.cmd BEFORE turning test-signing mode off.'
+Write-Host 'To remove everything, run uninstall.cmd.'

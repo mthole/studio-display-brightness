@@ -28,10 +28,10 @@ certificate from anyone else is added to your PC.
 
 Uninstall
 ---------
-Double-click uninstall.cmd BEFORE turning test-signing mode off. With test
-signing off, Windows refuses to load the driver and the monitor's device entry
-fails along with it. Afterwards:   bcdedit /set testsigning off   then reboot,
-and turn Secure Boot back on.
+Double-click uninstall.cmd. Then, in an elevated prompt:
+    bcdedit /set testsigning off
+reboot, and turn Secure Boot back on. Do it in that order: with test signing
+off, Windows won't load the driver.
 
 Automatic brightness
 --------------------

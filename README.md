@@ -68,7 +68,7 @@ changes every time. The relay watches that setting and applies what the service 
 
 ## Install
 
-Read [What it costs](#what-it-costs) first, in particular the uninstall order.
+Read [What it costs](#what-it-costs) first.
 
 ### From a release
 
@@ -139,15 +139,14 @@ The sensor can go to Windows or to apps, not both.
 
 ## Uninstall
 
-**Uninstall the driver before turning test-signing off.** With test-signing off, Windows
-refuses to load the test-signed driver, and a filter that fails to load takes the
-monitor's device entry down with it. The picture should survive, but color profiles hang
-off that entry.
-
 If you installed from a release, double-click `uninstall.cmd` in the folder you extracted.
 It removes the relay and, after one administrator prompt, the driver and the certificate's
 trust. Then, in an elevated prompt, run `bcdedit /set testsigning off`, reboot, and turn
 Secure Boot back on.
+
+Uninstall first, then turn test signing off. In the other order Windows won't load the
+driver, and the display's entry in Device Manager shows an error until you uninstall or
+turn test signing back on. The picture itself should be unaffected.
 
 If you installed from source:
 

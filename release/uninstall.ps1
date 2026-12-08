@@ -6,9 +6,6 @@
   Run it from an ordinary (not elevated) PowerShell window, or double-click uninstall.cmd.
   It asks for administrator rights once, for the driver step.
 
-  RUN THIS BEFORE TURNING TEST-SIGNING MODE OFF. With test signing off, Windows refuses
-  to load the driver, and the monitor's device entry fails along with it.
-
     1. Stops the relay, removes it from login and deletes its installed copy.
     2. With administrator rights: removes the driver, its settings and the
        certificate from the machine's trusted stores, and restarts Windows'
@@ -16,6 +13,7 @@
 
   It does not touch test-signing mode. Turn that off yourself afterwards, elevated:
       bcdedit /set testsigning off     then reboot, and turn Secure Boot back on.
+  Uninstall first: with test signing off, Windows won't load the driver.
 
 .PARAMETER RemoveSigningKey
   Also delete this PC's signing certificate and its private key from your own
