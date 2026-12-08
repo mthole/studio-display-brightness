@@ -17,7 +17,7 @@ You need
 Install
 -------
 1. Turn Secure Boot off in your PC's firmware settings. If the drive uses
-   BitLocker, have your recovery key to hand first.
+   BitLocker, have your recovery key handy first.
 2. In an elevated prompt:   bcdedit /set testsigning on      then reboot.
 3. Extract this whole zip to a folder you will keep, then double-click
    install.cmd. It asks for administrator rights once.
@@ -49,4 +49,4 @@ bin\sdb-relay.exe              the relay: writes each brightness level to the di
 driver\package\                the driver, unsigned, as built from the source
 driver\, scripts\              the same scripts as in the repository
 
-Source, licence (MIT) and details:  https://github.com/mthole/studio-display-brightness
+Source, license (MIT) and details:  https://github.com/mthole/studio-display-brightness

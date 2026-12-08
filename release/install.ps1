@@ -70,7 +70,7 @@ if (-not $bootOn -and -not $PrepareOnly) {
   Write-Host '    Windows is not in test-signing mode, so it would refuse to load the driver.' -ForegroundColor Yellow
   Write-Host '    This script does not change boot settings. To turn it on yourself:'
   Write-Host '      1. Turn Secure Boot off in your PC''s firmware settings. If the drive uses'
-  Write-Host '         BitLocker, have your recovery key to hand first.'
+  Write-Host '         BitLocker, have your recovery key handy first.'
   Write-Host '      2. In an elevated prompt:   bcdedit /set testsigning on'
   Write-Host '      3. Reboot, then run this again.'
   Write-Host '    While it is on, Windows shows a "Test Mode" watermark and some games'' anti-cheat'

@@ -76,7 +76,7 @@ The [release package](https://github.com/mthole/studio-display-brightness/releas
 relay and the driver already built, so there is nothing to compile.
 
 1. Turn Secure Boot off in your PC's firmware settings. If the drive uses BitLocker, have
-   your recovery key to hand first.
+   your recovery key handy first.
 2. In an elevated prompt, run `bcdedit /set testsigning on`, then reboot.
 3. Extract the whole zip to a folder you will keep, and double-click `install.cmd`.
    It asks for administrator rights once.
