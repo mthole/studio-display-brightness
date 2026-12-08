@@ -106,7 +106,8 @@ different PnP containers.
 | `SbppMonFilter/SbppMonFilter.c` | The filter. |
 | `SbppMonFilter/SbppMonFilter.inf` | Extension INF: adds the lower filter via `[DDInstall.Filters]` and sets `BrightnessControl`; `monitor.inf` stays the function driver. |
 | `SbppMonFilter/SbppMonFilter.vcxproj` | KMDF 1.15, x64. |
-| `build-driver.ps1` | EWDK build, test-signs the `.sys` and `.cat`. Not elevated. |
+| `build-driver.ps1` | EWDK build, test-signs the `.sys` and `.cat`. Not elevated. `-Unsigned` also writes the unsigned package that releases ship. |
+| `build-driver-nuget.ps1` | The same driver built with the kit from NuGet (`packages.config`, `Directory.Build.props`), unsigned. What CI runs. It stamps the INF itself and skips ApiValidator, because the NuGet kit has neither tool; the EWDK build runs both. |
 | `install-dev.ps1` | Elevated install. |
 | `uninstall-dev.ps1` | Elevated removal: packages, filter, service, `BrightnessControl`; `-RemoveCertificate`. |
 | `driver-status.ps1` | Stack position, setup results, relay connection, Windows' level; `-SetTo`. |

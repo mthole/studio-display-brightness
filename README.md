@@ -88,6 +88,12 @@ like. To remove everything, double-click `uninstall.cmd`.
 
 ### From source
 
+The steps below build the driver with the Enterprise WDK ISO, sign it and install it on
+this PC. Without the ISO, `driver/build-driver-nuget.ps1` builds the same driver with the
+kit from NuGet packages, unsigned, and `tools/make-release.ps1 -SkipBuild` turns that into
+the release package. GitHub Actions builds every push that way; the package is attached to
+each run.
+
 ```powershell
 # 1. Build and test-sign the driver (not elevated). Looks for Downloads\EWDK*.iso.
 #    Creates a test certificate in your user store; its private key cannot be exported.
