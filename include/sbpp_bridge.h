@@ -43,7 +43,7 @@ typedef struct _SBPP_REQUEST {
     unsigned long Reserved;
 } SBPP_REQUEST;
 
-#define SBPP_REPORT_ADJUSTABLE 0x00000001u  /* not under HDR or a locked colour preset */
+#define SBPP_REPORT_ADJUSTABLE 0x00000001u  /* not under HDR or a locked color preset */
 
 typedef struct _SBPP_REPORT {
     unsigned long Version;          /* SBPP_BRIDGE_VERSION */

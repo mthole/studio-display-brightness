@@ -16,7 +16,7 @@
        Display monitor devnode (pnputil /add-driver /install).
     5. Restarts the Display Enhancement Service. It decides which displays have
        a brightness when it starts, so without this the Settings slider stays
-       greyed out until the next reboot.
+       grayed out until the next reboot.
     6. Shows the result: device status, driver stack, service state.
 
   Undo all of it with uninstall-dev.ps1 (add -RemoveCertificate to also drop

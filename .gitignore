@@ -5,3 +5,6 @@ obj/
 # driver build output and the exported test certificate (driver/build-driver.ps1)
 driver/out/
 driver/SbppMonFilter/x64/
+
+# release packages (tools/make-release.ps1) and the signed copy the installer makes
+dist/

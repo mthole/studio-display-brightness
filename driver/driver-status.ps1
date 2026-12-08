@@ -70,7 +70,7 @@ if (-not $b) {
   $des = Get-Service DisplayEnhancementService -EA SilentlyContinue
   if ($des) {
     "  Display Enhancement Service: {0}{1}" -f $des.Status,
-      $(if ($des.Status -eq 'Running') { ' (if the Settings slider is greyed out, restart it elevated: Restart-Service DisplayEnhancementService)' } else { '' })
+      $(if ($des.Status -eq 'Running') { ' (if the Settings slider is grayed out, restart it elevated: Restart-Service DisplayEnhancementService)' } else { '' })
   }
 }
 

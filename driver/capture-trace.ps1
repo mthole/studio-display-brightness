@@ -17,7 +17,7 @@
 
   By default it records for -Seconds while you use the brightness controls.
   With -RestartDevice it first restarts the monitor devnode, so monitor.sys's
-  brightness initialisation is in the trace too (the screen may flicker once).
+  brightness initialization is in the trace too (the screen may flicker once).
   The .etl and a decoded .xml land in driver\out\trace\.
 #>
 param(
@@ -52,7 +52,7 @@ try {
   if ($RestartDevice) {
     $mon = Get-PnpDevice -Class Monitor -PresentOnly | Where-Object { $_.InstanceId -like 'DISPLAY\APPAE3A\*' } | Select-Object -First 1
     if (-not $mon) { throw 'Studio Display monitor devnode (DISPLAY\APPAE3A) not found' }
-    Write-Host 'restarting the monitor devnode (monitor.sys re-initialises brightness)'
+    Write-Host 'restarting the monitor devnode (monitor.sys re-initializes brightness)'
     & pnputil.exe /restart-device $mon.InstanceId | Out-Null
   }
   Write-Host "recording for $Seconds s - use the Settings / Quick Settings slider, brightness keys, the tray slider"

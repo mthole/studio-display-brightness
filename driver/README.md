@@ -45,7 +45,7 @@ plus an `ACPI_INTERFACE_STANDARD2` that accepts the notification registration
 (DES), which is what the Settings and Quick Settings sliders talk to.
 
 **DES only looks once.** It decides which displays have a brightness when it starts.
-After a first install the slider shows greyed out until DES restarts; `install-dev.ps1`
+After a first install the slider shows grayed out until DES restarts; `install-dev.ps1`
 restarts it for you. From then on DES picks the display up again across monitor
 reconnects on its own.
 
@@ -144,7 +144,7 @@ a monitor reconnect, sleep or a reboot.
 
 - **Uninstall before turning test-signing off.** With test-signing off Windows refuses
   the test-signed filter, and a filter that fails to load takes the monitor devnode down
-  with it - which is where colour profiles, HDR capabilities and EDID hang. Order:
+  with it - which is where color profiles, HDR capabilities and EDID hang. Order:
   `uninstall-dev.ps1`, then `bcdedit /set testsigning off`, then reboot.
 - **Studio Display (2022) only** (`MONITOR\APPAE3A`). Other Apple displays need their
   monitor hardware ID added to the INF, and testing.

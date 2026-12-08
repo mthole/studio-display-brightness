@@ -114,7 +114,7 @@ The sensor can go to Windows or to apps, not both.
 
 **Uninstall the driver before turning test-signing off.** With test-signing off, Windows
 refuses to load the test-signed driver, and a filter that fails to load takes the
-monitor's device entry down with it. The picture should survive, but colour profiles and
+monitor's device entry down with it. The picture should survive, but color profiles and
 HDR settings hang off that entry.
 
 ```powershell
@@ -194,6 +194,6 @@ Built with [Claude](https://claude.com/claude-code), working together on the PC.
 direction, made the design calls and did the testing; Claude wrote the code and did the
 reverse engineering.
 
-## Licence
+## License
 
 [MIT](LICENSE).
