@@ -12,9 +12,12 @@
 //
 // It never decides a level itself. Windows owns brightness; this is the last hop.
 //
-//   sdb-relay            run in the background (no window)
+//   sdb-relay            run in the background, with a notification-area (tray) icon: it shows
+//                        that the relay is running and connected, and has a brightness slider,
+//                        Restart and Quit
 //   sdb-relay run --raw  the same, without the plan watch: only what the driver relays is
 //                        written. Plan changes Windows never acts on are logged, not applied.
+//   sdb-relay run --no-tray  run with no icon at all
 //   sdb-relay status     print the panel's level and whether the driver and a relay are there
 //   sdb-relay set <pct>  write a level straight to the panel (diagnostics; Windows is not told)
 //   sdb-relay stop       ask the running relay to exit
@@ -26,6 +29,8 @@
 #include <powrprof.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <commctrl.h>
+#include <windowsx.h>
 extern "C" {
 #include <hidsdi.h>
 #include <hidpi.h>
@@ -47,6 +52,11 @@ extern "C" {
 #pragma comment(lib, "powrprof.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "comctl32.lib")
+// Common Controls 6, so the tray slider is drawn in the current Windows style.
+#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 namespace {
 
@@ -121,6 +131,38 @@ void openLog() {
 	}
 	g_log = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
 	                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
+std::wstring fmt(const wchar_t *f, ...) {
+	va_list ap;
+	va_start(ap, f);
+	std::wstring s = format(f, ap);
+	va_end(ap);
+	return s;
+}
+
+/* ------------------------------------------------------- what the tray shows */
+
+// The relay loop runs on its own thread; the tray icon lives on the main thread and is told
+// to redraw whenever one of these changes.
+enum class Link : long { Starting, NoPanel, NoDriver, Connected };
+
+constexpr UINT kMsgState = WM_APP + 1;   // the link or the level changed
+constexpr UINT kMsgTray  = WM_APP + 2;   // the notification-area icon's callback
+
+std::atomic<long> g_link{(long)Link::Starting};
+std::atomic<int>  g_level{-1};           // the panel's level as the relay last wrote or read it
+std::atomic<HWND> g_tray{nullptr};       // the tray's hidden window, while there is one
+
+void notifyTray() {
+	HWND h = g_tray.load();
+	if (h) PostMessageW(h, kMsgState, 0, 0);
+}
+void setLink(Link l) {
+	if (g_link.exchange((long)l) != (long)l) notifyTray();
+}
+void setLevel(int pct) {
+	if (g_level.exchange(pct) != pct) notifyTray();
 }
 
 /* ------------------------------------------------------------------ panel */
@@ -331,6 +373,7 @@ bool apply(Panel &panel, int pct, int &level, const wchar_t *why) {
 	}
 	logLine(L"%s: %d%% -> %d%% (raw %lu)", why, level, pct, raw);
 	level = pct;
+	setLevel(level);
 	return true;
 }
 
@@ -347,6 +390,8 @@ void session(HANDLE dev, Panel &panel) {
 	logLine(L"connected to the driver; panel at %d%% (raw %lu), Windows holds %d%%", level, raw, windowsLevel());
 	if (!sendReport(dev, applied, level)) return;
 	g_connected.store(true);
+	setLevel(level);
+	setLink(Link::Connected);
 
 	OVERLAPPED ov{};
 	ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -454,6 +499,7 @@ void session(HANDLE dev, Panel &panel) {
 	}
 
 	g_connected.store(false);
+	setLink(Link::NoDriver);
 	if (waiting) {
 		CancelIoEx(dev, &ov);
 		DWORD got = 0;
@@ -464,31 +510,15 @@ void session(HANDLE dev, Panel &panel) {
 
 bool stopped(DWORD waitMs) { return WaitForSingleObject(g_stop, waitMs) != WAIT_TIMEOUT; }
 
-int run() {
-	HANDLE mutex = CreateMutexW(nullptr, TRUE, kInstanceMutex);
-	if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
-		print(L"A relay is already running.");
-		return 1;
-	}
-	openLog();
-	g_stop = CreateEventW(nullptr, TRUE, FALSE, kStopEvent);
-	g_plan = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-	if (!g_stop || !g_plan) return 1;
-	logLine(L"sdb-relay started (pid %lu)%s", GetCurrentProcessId(),
-	        g_raw ? L", raw mode: plan changes are logged, never applied" : L"");
-
-	HPOWERNOTIFY                       planNotify = nullptr;
-	DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS sub{onPlanBrightness, nullptr};
-	GUID                               planGuid = kPlanBrightness;
-	DWORD rc = PowerSettingRegisterNotification(&planGuid, DEVICE_NOTIFY_CALLBACK, &sub, &planNotify);
-	if (rc != ERROR_SUCCESS) logLine(L"watching the plan brightness failed (%lu); dropped key presses will stay dropped", rc);
-
+// The relay itself: reconnects to the panel and the driver until stop. Runs on its own thread.
+void relayLoop() {
 	Panel panel;
 	bool  saidNoPanel = false, saidNoDriver = false;
 	while (!stopped(0)) {
 		if (!panel.isOpen() && !panel.open()) {
 			if (!saidNoPanel) logLine(L"no Studio Display brightness control found; waiting for one");
 			saidNoPanel = true;
+			setLink(Link::NoPanel);
 			stopped(3000);
 			continue;
 		}
@@ -505,6 +535,7 @@ int run() {
 				                                      L"may hold it; retrying",
 				        err);
 			saidNoDriver = true;
+			setLink(Link::NoDriver);
 			stopped(3000);
 			continue;
 		}
@@ -515,11 +546,404 @@ int run() {
 		logLine(L"disconnected from the driver");
 		stopped(2000);   // back off before reconnecting
 	}
+}
+
+DWORD WINAPI relayThread(LPVOID) {
+	relayLoop();
+	HWND h = g_tray.load();   // `sdb-relay stop`: take the icon down with it
+	if (h) PostMessageW(h, WM_CLOSE, 0, 0);
+	return 0;
+}
+
+/* ------------------------------------------------------------------- tray */
+
+// Brightness set from the tray goes through Windows, like any other slider: the power plan's
+// display brightness is written and the plan re-applied. The Display Enhancement Service
+// then sets the level through the driver, and if it drops the change the plan watch applies
+// it. Windows stays the owner of the level, and its own sliders follow.
+constexpr GUID kVideoSubgroup = {0x7516b95f, 0xf776, 0x4464, {0x8c, 0x53, 0x06, 0x16, 0x7f, 0x40, 0xcc, 0x99}};
+
+bool setWindowsBrightness(int pct) {
+	GUID *scheme = nullptr;
+	DWORD rc     = PowerGetActiveScheme(nullptr, &scheme);
+	if (rc == ERROR_SUCCESS) {
+		DWORD v = (DWORD)std::clamp(pct, 0, 100);
+		rc      = PowerWriteACValueIndex(nullptr, scheme, &kVideoSubgroup, &kPlanBrightness, v);
+		if (rc == ERROR_SUCCESS) rc = PowerWriteDCValueIndex(nullptr, scheme, &kVideoSubgroup, &kPlanBrightness, v);
+		if (rc == ERROR_SUCCESS) rc = PowerSetActiveScheme(nullptr, scheme);
+		LocalFree(scheme);
+	}
+	if (rc != ERROR_SUCCESS) logLine(L"tray: setting %d%% through the power plan failed (%lu)", pct, rc);
+	return rc == ERROR_SUCCESS;
+}
+
+constexpr UINT kIconId = 1;
+enum : UINT { kCmdSlider = 100, kCmdSettings, kCmdLog, kCmdRestart, kCmdQuit };
+
+UINT  g_taskbarCreated = 0;   // Explorer restarted: the icon has to be added again
+HICON g_iconLive = nullptr, g_iconWait = nullptr;
+bool  g_restart  = false;
+
+// A small sun, drawn here so the program needs no resource file. Amber and filled while the
+// relay is connected to the driver; grey and hollow while it waits for the display or driver.
+HICON makeIcon(int size, bool live) {
+	BITMAPV5HEADER bi{};
+	bi.bV5Size        = sizeof(bi);
+	bi.bV5Width       = size;
+	bi.bV5Height      = -size;
+	bi.bV5Planes      = 1;
+	bi.bV5BitCount    = 32;
+	bi.bV5Compression = BI_BITFIELDS;
+	bi.bV5RedMask     = 0x00FF0000;
+	bi.bV5GreenMask   = 0x0000FF00;
+	bi.bV5BlueMask    = 0x000000FF;
+	bi.bV5AlphaMask   = 0xFF000000;
+	void   *bits = nullptr;
+	HDC     dc   = GetDC(nullptr);
+	HBITMAP color = CreateDIBSection(dc, reinterpret_cast<BITMAPINFO *>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
+	ReleaseDC(nullptr, dc);
+	if (!color || !bits) return nullptr;
+
+	const double c = size / 2.0, core = size * 0.25, hole = size * 0.14;
+	const double rayIn = size * 0.35, rayOut = size * 0.49, rayHalf = size * 0.06;
+	const double step  = 3.14159265358979323846 / 4;
+	const DWORD  rgb   = live ? 0xFFC42E : 0x9A9A9A;
+	auto *px = static_cast<DWORD *>(bits);
+	for (int y = 0; y < size; ++y)
+		for (int x = 0; x < size; ++x) {
+			int hits = 0;   // 4x4 samples per pixel, for smooth edges
+			for (int sy = 0; sy < 4; ++sy)
+				for (int sx = 0; sx < 4; ++sx) {
+					double dx = x + (sx + 0.5) / 4 - c, dy = y + (sy + 0.5) / 4 - c;
+					double d  = std::sqrt(dx * dx + dy * dy);
+					bool   in = d <= core && (live || d >= hole);
+					if (!in && d >= rayIn && d <= rayOut) {
+						double a   = std::atan2(dy, dx);
+						double ray = std::round(a / step) * step;
+						in         = d * std::fabs(std::sin(a - ray)) <= rayHalf;
+					}
+					hits += in ? 1 : 0;
+				}
+			DWORD alpha        = (DWORD)(hits * 255 / 16);
+			px[y * size + x]   = (alpha << 24) | (alpha ? rgb : 0);
+		}
+
+	std::vector<BYTE> zeros((size_t)((size + 15) / 16 * 2) * (size_t)size, 0);
+	HBITMAP  mask = CreateBitmap(size, size, 1, 1, zeros.data());
+	ICONINFO ii{TRUE, 0, 0, mask, color};
+	HICON    icon = CreateIconIndirect(&ii);
+	DeleteObject(mask);
+	DeleteObject(color);
+	return icon;
+}
+
+void makeIcons() {
+	if (g_iconLive) DestroyIcon(g_iconLive);
+	if (g_iconWait) DestroyIcon(g_iconWait);
+	int size   = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
+	g_iconLive = makeIcon(size, true);
+	g_iconWait = makeIcon(size, false);
+}
+
+std::wstring statusText() {
+	int lvl = g_level.load();
+	switch ((Link)g_link.load()) {
+	case Link::Connected:
+		return lvl >= 0 ? fmt(L"%d%% - connected%s", lvl, g_raw ? L" (raw mode)" : L"") : L"connected";
+	case Link::NoPanel: return L"waiting for the Studio Display";
+	case Link::NoDriver: return L"waiting for the brightness driver";
+	default: return L"starting";
+	}
+}
+
+void trayIcon(HWND wnd, DWORD action) {
+	NOTIFYICONDATAW nid{};
+	nid.cbSize           = sizeof(nid);
+	nid.hWnd             = wnd;
+	nid.uID              = kIconId;
+	nid.uFlags           = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+	nid.uCallbackMessage = kMsgTray;
+	nid.hIcon            = (Link)g_link.load() == Link::Connected ? g_iconLive : g_iconWait;
+	std::wstring tip     = L"Studio Display brightness\n" + statusText();
+	wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
+	if (!Shell_NotifyIconW(action, &nid) && action == NIM_MODIFY) {
+		trayIcon(wnd, NIM_ADD);   // the icon went away (Explorer restarted before we heard)
+		return;
+	}
+	if (action == NIM_ADD) {
+		nid.uVersion = NOTIFYICON_VERSION_4;
+		Shell_NotifyIconW(NIM_SETVERSION, &nid);
+	}
+}
+
+void trayIconRemove(HWND wnd) {
+	NOTIFYICONDATAW nid{};
+	nid.cbSize = sizeof(nid);
+	nid.hWnd   = wnd;
+	nid.uID    = kIconId;
+	Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+/* --- the slider: a small popup by the icon, hidden again when it loses focus */
+
+struct Slider {
+	HWND      wnd = nullptr, track = nullptr, label = nullptr;
+	HFONT     font = nullptr;
+	int       pending = -1, sent = -1;
+	bool      timer   = false;
+	ULONGLONG hiddenAt = 0;
+} g_slider;
+
+void sliderLabel(int pct) { SetWindowTextW(g_slider.label, fmt(L"Studio Display brightness  %d%%", pct).c_str()); }
+
+void sliderFlush() {
+	KillTimer(g_slider.wnd, 1);
+	g_slider.timer = false;
+	if (g_slider.pending >= 0 && g_slider.pending != g_slider.sent) {
+		g_slider.sent = g_slider.pending;
+		setWindowsBrightness(g_slider.pending);
+	}
+	g_slider.pending = -1;
+}
+
+LRESULT CALLBACK sliderProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
+	switch (msg) {
+	case WM_HSCROLL: {
+		int pct = (int)SendMessageW(g_slider.track, TBM_GETPOS, 0, 0);
+		sliderLabel(pct);
+		g_slider.pending = pct;
+		if (LOWORD(wp) == TB_ENDTRACK) sliderFlush();
+		else if (!g_slider.timer)   // a drag sends many; pass on one every 80 ms
+			g_slider.timer = SetTimer(wnd, 1, 80, nullptr) != 0;
+		return 0;
+	}
+	case WM_TIMER: sliderFlush(); return 0;
+	case WM_ACTIVATE:
+		if (LOWORD(wp) == WA_INACTIVE) {
+			sliderFlush();
+			ShowWindow(wnd, SW_HIDE);
+			g_slider.hiddenAt = GetTickCount64();
+		}
+		return 0;
+	case WM_CTLCOLORSTATIC:
+		SetBkColor(reinterpret_cast<HDC>(wp), GetSysColor(COLOR_WINDOW));
+		SetTextColor(reinterpret_cast<HDC>(wp), GetSysColor(COLOR_WINDOWTEXT));
+		return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+	case WM_CLOSE: ShowWindow(wnd, SW_HIDE); return 0;
+	}
+	return DefWindowProcW(wnd, msg, wp, lp);
+}
+
+void showSlider(POINT at) {
+	if (IsWindowVisible(g_slider.wnd)) return;
+	if (GetTickCount64() - g_slider.hiddenAt < 300) return;   // this click is what just closed it
+	HINSTANCE inst = GetModuleHandleW(nullptr);
+	if (!g_slider.wnd) {
+		g_slider.wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"SdbRelaySlider", L"Studio Display brightness",
+		                               WS_POPUP | WS_BORDER, 0, 0, 10, 10, nullptr, nullptr, inst, nullptr);
+		g_slider.label = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, g_slider.wnd, nullptr,
+		                                 inst, nullptr);
+		g_slider.track = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+		                                 0, 0, 10, 10, g_slider.wnd, nullptr, inst, nullptr);
+		if (!g_slider.wnd || !g_slider.track) return;
+		SendMessageW(g_slider.track, TBM_SETRANGE, FALSE, MAKELPARAM(0, 100));
+		SendMessageW(g_slider.track, TBM_SETPAGESIZE, 0, 10);
+		SendMessageW(g_slider.track, TBM_SETLINESIZE, 0, 1);
+	}
+
+	// Size for the monitor the icon is on, and keep it inside that monitor's work area.
+	UINT dpi = GetDpiForWindow(g_slider.wnd);
+	auto px  = [dpi](int v) { return MulDiv(v, (int)dpi, 96); };
+	if (!g_slider.font) {
+		NONCLIENTMETRICSW ncm{};
+		ncm.cbSize = sizeof(ncm);
+		if (SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi))
+			g_slider.font = CreateFontIndirectW(&ncm.lfMessageFont);
+		if (g_slider.font) SendMessageW(g_slider.label, WM_SETFONT, (WPARAM)g_slider.font, FALSE);
+	}
+	int w = px(280), h = px(76);
+	MONITORINFO mi{};
+	mi.cbSize = sizeof(mi);
+	GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mi);
+	RECT wa = mi.rcWork;
+	int  x  = std::clamp((int)at.x - w / 2, (int)wa.left + px(8), (int)wa.right - w - px(8));
+	int  y  = (int)at.y - h - px(16);
+	if (y < wa.top) y = (int)at.y + px(16);   // taskbar at the top of the screen
+	y = std::clamp(y, (int)wa.top + px(8), (int)wa.bottom - h - px(8));
+	SetWindowPos(g_slider.wnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+	MoveWindow(g_slider.label, px(14), px(10), w - px(28), px(20), FALSE);
+	MoveWindow(g_slider.track, px(8), px(34), w - px(16), px(32), FALSE);
+
+	int pct = g_level.load();
+	if (pct < 0) pct = windowsLevel();
+	pct = std::clamp(pct, 0, 100);
+	SendMessageW(g_slider.track, TBM_SETPOS, TRUE, pct);
+	sliderLabel(pct);
+	g_slider.pending = -1;
+	g_slider.sent    = pct;
+	ShowWindow(g_slider.wnd, SW_SHOW);
+	SetForegroundWindow(g_slider.wnd);
+	SetFocus(g_slider.track);
+}
+
+/* --- the icon's window and menu */
+
+void showMenu(HWND wnd, POINT at) {
+	HMENU m = CreatePopupMenu();
+	if (!m) return;
+	AppendMenuW(m, MF_STRING | MF_GRAYED, 0, statusText().c_str());
+	AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+	AppendMenuW(m, MF_STRING, kCmdSlider, L"&Brightness...");
+	AppendMenuW(m, MF_STRING, kCmdSettings, L"&Display settings");
+	AppendMenuW(m, MF_STRING, kCmdLog, L"Open &log");
+	AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+	AppendMenuW(m, MF_STRING, kCmdRestart, L"&Restart relay");
+	AppendMenuW(m, MF_STRING, kCmdQuit, L"&Quit relay");
+	SetForegroundWindow(wnd);   // so the menu closes when you click elsewhere
+	UINT cmd = (UINT)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, at.x, at.y, wnd, nullptr);
+	DestroyMenu(m);
+	PostMessageW(wnd, WM_NULL, 0, 0);
+
+	switch (cmd) {
+	case kCmdSlider: showSlider(at); break;
+	case kCmdSettings: ShellExecuteW(nullptr, L"open", L"ms-settings:display", nullptr, nullptr, SW_SHOWNORMAL); break;
+	case kCmdLog: ShellExecuteW(nullptr, L"open", logPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+	case kCmdRestart:
+		logLine(L"tray: restart");
+		g_restart = true;
+		DestroyWindow(wnd);
+		break;
+	case kCmdQuit:
+		logLine(L"tray: quit");
+		DestroyWindow(wnd);
+		break;
+	}
+}
+
+LRESULT CALLBACK trayProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
+	if (g_taskbarCreated && msg == g_taskbarCreated) {
+		makeIcons();
+		trayIcon(wnd, NIM_ADD);
+		return 0;
+	}
+	switch (msg) {
+	case kMsgState: trayIcon(wnd, NIM_MODIFY); return 0;
+	case kMsgTray: {
+		POINT at{GET_X_LPARAM(wp), GET_Y_LPARAM(wp)};
+		switch (LOWORD(lp)) {
+		case NIN_SELECT:
+		case NIN_KEYSELECT: showSlider(at); break;
+		case WM_CONTEXTMENU: showMenu(wnd, at); break;
+		}
+		return 0;
+	}
+	case WM_DISPLAYCHANGE:
+	case WM_SETTINGCHANGE:
+		makeIcons();
+		trayIcon(wnd, NIM_MODIFY);
+		return 0;
+	case WM_CLOSE: DestroyWindow(wnd); return 0;
+	case WM_DESTROY:
+		g_tray.store(nullptr);
+		trayIconRemove(wnd);
+		PostQuitMessage(0);
+		return 0;
+	}
+	return DefWindowProcW(wnd, msg, wp, lp);
+}
+
+// Returns the icon's hidden window, or null (the relay then runs without an icon).
+HWND createTray() {
+	SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+	INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
+	InitCommonControlsEx(&icc);
+	HINSTANCE inst = GetModuleHandleW(nullptr);
+
+	WNDCLASSEXW wc{};
+	wc.cbSize        = sizeof(wc);
+	wc.lpfnWndProc   = trayProc;
+	wc.hInstance     = inst;
+	wc.lpszClassName = L"SdbRelayTray";
+	RegisterClassExW(&wc);
+	wc.lpfnWndProc   = sliderProc;
+	wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+	wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
+	wc.lpszClassName = L"SdbRelaySlider";
+	RegisterClassExW(&wc);
+
+	g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+	// A hidden top-level window, not a message-only one: only top-level windows hear the
+	// TaskbarCreated broadcast.
+	HWND wnd = CreateWindowExW(0, L"SdbRelayTray", L"sdb-relay", WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
+	if (!wnd) {
+		logLine(L"tray: creating the icon's window failed (%lu); running without an icon", GetLastError());
+		return nullptr;
+	}
+	// The relay runs unelevated, so this only matters if it is ever started elevated.
+	ChangeWindowMessageFilterEx(wnd, g_taskbarCreated, MSGFLT_ALLOW, nullptr);
+	makeIcons();
+	g_tray.store(wnd);
+	trayIcon(wnd, NIM_ADD);
+	return wnd;
+}
+
+int run(bool tray) {
+	HANDLE mutex = CreateMutexW(nullptr, TRUE, kInstanceMutex);
+	if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+		print(L"A relay is already running.");
+		return 1;
+	}
+	openLog();
+	g_stop = CreateEventW(nullptr, TRUE, FALSE, kStopEvent);
+	g_plan = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+	if (!g_stop || !g_plan) return 1;
+	logLine(L"sdb-relay started (pid %lu)%s%s", GetCurrentProcessId(),
+	        g_raw ? L", raw mode: plan changes are logged, never applied" : L"", tray ? L"" : L", no tray icon");
+
+	HPOWERNOTIFY                       planNotify = nullptr;
+	DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS sub{onPlanBrightness, nullptr};
+	GUID                               planGuid = kPlanBrightness;
+	DWORD rc = PowerSettingRegisterNotification(&planGuid, DEVICE_NOTIFY_CALLBACK, &sub, &planNotify);
+	if (rc != ERROR_SUCCESS) logLine(L"watching the plan brightness failed (%lu); dropped key presses will stay dropped", rc);
+
+	HWND   wnd    = tray ? createTray() : nullptr;
+	HANDLE worker = CreateThread(nullptr, 0, relayThread, nullptr, 0, nullptr);
+	if (!worker) {
+		logLine(L"starting the relay thread failed (%lu)", GetLastError());
+		if (wnd) DestroyWindow(wnd);
+	} else if (wnd) {
+		MSG msg;
+		while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+			TranslateMessage(&msg);
+			DispatchMessageW(&msg);
+		}
+	}
+	SetEvent(g_stop);   // the icon was closed: Quit or Restart
+	if (worker) {
+		WaitForSingleObject(worker, INFINITE);
+		CloseHandle(worker);
+	}
 
 	if (planNotify) PowerSettingUnregisterNotification(planNotify);
 	logLine(L"sdb-relay stopped");
 	ReleaseMutex(mutex);
 	CloseHandle(mutex);
+
+	if (g_restart) {
+		// Same program, same arguments. The old instance's mutex and driver handle are
+		// closed by now; the new one retries the driver for a few seconds anyway.
+		wchar_t exe[MAX_PATH];
+		GetModuleFileNameW(nullptr, exe, MAX_PATH);
+		std::wstring        cmdline = GetCommandLineW();
+		STARTUPINFOW        si{sizeof(si)};
+		PROCESS_INFORMATION pi{};
+		if (CreateProcessW(exe, cmdline.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+			CloseHandle(pi.hThread);
+			CloseHandle(pi.hProcess);
+		} else {
+			logLine(L"tray: starting the relay again failed (%lu)", GetLastError());
+		}
+	}
 	return 0;
 }
 
@@ -596,18 +1020,20 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 	std::wstring cmd = L"run";
 	std::wstring value;   // the first argument after the command
 	bool         haveCmd = false;
+	bool         tray    = true;
 	for (int i = 1; argv && i < argc; ++i) {
 		std::wstring a = argv[i];
 		if (a == L"--raw") g_raw = true;
+		else if (a == L"--no-tray") tray = false;
 		else if (!haveCmd) { cmd = a; haveCmd = true; }
 		else if (value.empty()) value = a;
 	}
 	int rc = 2;
-	if (cmd == L"run") rc = run();
+	if (cmd == L"run") rc = run(tray);
 	else if (cmd == L"status") rc = status();
 	else if (cmd == L"stop") rc = stopRelay();
 	else if (cmd == L"set" && !value.empty()) rc = setPanel(_wtoi(value.c_str()));
-	else print(L"usage: sdb-relay [run [--raw] | status | set <percent> | stop]");
+	else print(L"usage: sdb-relay [run [--raw] [--no-tray] | status | set <percent> | stop]");
 	if (argv) LocalFree(argv);
 	return rc;
 }

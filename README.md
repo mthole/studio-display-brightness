@@ -40,7 +40,12 @@ Settings / Quick Settings sliders    automatic brightness    Logi Options+, scri
 - **The driver** (`driver/`) is a small kernel filter under Windows' monitor driver. It has
   no USB code. It hands each "set this level" to the relay and remembers the level for when
   Windows asks. Design notes: [driver/README.md](driver/README.md).
-- **The relay** (`relay/`) is a background program with no window. It writes each level to
+- **The relay** (`relay/`) is a background program whose only window is a notification-area
+  icon: an amber sun while it is connected to the driver, grey and hollow while it waits for
+  the display or the driver, and no icon when it isn't running. Left-click opens a
+  brightness slider (it sets the level through Windows' power plan, so Windows stays the
+  owner); right-click has the current level, Display settings, Open log, Restart relay and
+  Quit relay. `sdb-relay run --no-tray` runs without it. It writes each level to
   the panel, reports back what it applied, and never decides a level itself. It also
   applies the key presses that Windows drops (see below).
 
