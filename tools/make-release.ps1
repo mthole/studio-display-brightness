@@ -10,8 +10,8 @@
     install.cmd, uninstall.cmd, install.ps1, uninstall.ps1, elevated.ps1, README.txt, LICENSE
     bin\sdb-relay.exe
     driver\package\      SbppMonFilter.sys, .inf, .cat - none of them signed
-    driver\*.ps1         install-dev, uninstall-dev, driver-status
-    scripts\*.ps1        install-relay, uninstall-relay, light-sensor
+    driver\*.ps1         common, install-dev, uninstall-dev, driver-status
+    scripts\*.ps1        common, install-relay, uninstall-relay, light-sensor
 
   The driver ships unsigned on purpose. install.ps1 makes a certificate on the user's own
   PC and signs with that, so nobody has to trust a certificate from this project.
@@ -52,8 +52,8 @@ Copy-Item (Join-Path $root 'release\*') $stage
 Copy-Item (Join-Path $root 'LICENSE') $stage
 Copy-Item $exe (Join-Path $stage 'bin')
 Copy-Item (Join-Path $raw '*') (Join-Path $stage 'driver\package')
-foreach ($s in 'install-dev.ps1', 'uninstall-dev.ps1', 'driver-status.ps1') { Copy-Item (Join-Path $root "driver\$s") (Join-Path $stage 'driver') }
-foreach ($s in 'install-relay.ps1', 'uninstall-relay.ps1', 'light-sensor.ps1') { Copy-Item (Join-Path $root "scripts\$s") (Join-Path $stage 'scripts') }
+foreach ($s in 'common.ps1', 'install-dev.ps1', 'uninstall-dev.ps1', 'driver-status.ps1') { Copy-Item (Join-Path $root "driver\$s") (Join-Path $stage 'driver') }
+foreach ($s in 'common.ps1', 'install-relay.ps1', 'uninstall-relay.ps1', 'light-sensor.ps1') { Copy-Item (Join-Path $root "scripts\$s") (Join-Path $stage 'scripts') }
 
 if (Test-Path $zip) { Remove-Item $zip -Force }
 Compress-Archive -Path $stage -DestinationPath $zip

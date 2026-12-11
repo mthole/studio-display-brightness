@@ -45,6 +45,7 @@ extern "C" {
 #include <cstdarg>
 #include <cstdio>
 #include <cwchar>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -432,24 +433,44 @@ constexpr GUID kPlanBrightness = {0xaded5e82, 0xb909, 0x4619, {0x99, 0x49, 0xf5,
 // The service normally follows within 100 ms; a held MX Keys key repeats about every 140 ms.
 constexpr ULONGLONG kPlanGraceMs = 150;
 
-HANDLE                 g_plan = nullptr;   // auto reset: the plan brightness changed
-std::atomic<long>      g_planPct{-1};      // last plan value seen; -1 until the first report
-std::atomic<ULONGLONG> g_planTick{0};
-std::atomic<unsigned>  g_resume{0};
-std::atomic<unsigned>  g_planGeneration{0};
+HANDLE g_plan = nullptr;   // auto reset: the plan brightness changed
+struct PlanChange {
+	long pct = -1;
+	ULONGLONG tick = 0;
+	unsigned generation = 0;
+};
+
+// The driver event can win the wait even when the plan callback ran first.
+constexpr bool sameChange(long pct, ULONGLONG tick, long request, ULONGLONG when) {
+	return pct == request && (tick >= when ? tick - when : when - tick) <= kPlanGraceMs;
+}
+static_assert(sameChange(42, 1000, 42, 1150) && sameChange(42, 1150, 42, 1000));
+static_assert(!sameChange(42, 1000, 32, 1010) && !sameChange(42, 1000, 42, 1151));
+
+std::mutex g_planLock;
+PlanChange g_change;
+PlanChange latestPlan() {
+	std::lock_guard lock(g_planLock);
+	return g_change;
+}
+std::atomic<unsigned> g_resume{0};
 bool g_watchResume = false;
-bool                   g_raw = false;      // --raw: watch the plan setting, but only to log it
+bool g_raw = false;      // --raw: watch the plan setting, but only to log it
 
 ULONG CALLBACK onPlanBrightness(PVOID, ULONG type, PVOID setting) {
 	if (type != PBT_POWERSETTINGCHANGE || !setting) return 0;
 	const auto *s = static_cast<const POWERBROADCAST_SETTING *>(setting);
 	if (s->DataLength < sizeof(DWORD) || !IsEqualGUID(s->PowerSetting, kPlanBrightness)) return 0;
 	long pct  = (long)std::min<DWORD>(*reinterpret_cast<const DWORD *>(s->Data), 100);
-	long prev = g_planPct.exchange(pct);
-	if (prev < 0 || pct == prev) return 0;   // the report on registering, or no change
-	// Keep the most recent explicit change even while the bridge is unavailable.
-	g_planTick.store(GetTickCount64());
-	++g_planGeneration;
+	{
+		std::lock_guard lock(g_planLock);
+		if (g_change.pct == pct) return 0;
+		if (g_change.pct < 0) {
+			g_change.pct = pct;   // initial report on registering
+			return 0;
+		}
+		g_change = {pct, GetTickCount64(), g_change.generation + 1};
+	}
 	if (!SetEvent(g_plan)) logLine(L"signalling a plan change failed (%lu)", GetLastError());
 	return 0;
 }
@@ -539,8 +560,10 @@ void session(HANDLE dev, Brightness &b) {
 	ULONG applied = 0;
 	long lastReqPct = -1, planPending = -1;
 	ULONGLONG lastReqTick = 0, planDue = 0, nextHealth = 0;
-	const ULONGLONG sessionStart = GetTickCount64();
+	unsigned seen = latestPlan().generation;
 	auto missing = [&](DWORD error) {
+		planPending = lastReqPct = -1;
+		seen = latestPlan().generation;
 		if ((Link)g_link.load() != Link::NoPanel) logLine(L"waiting for the panel");
 		panel.close();
 		b.invalidate();
@@ -577,7 +600,8 @@ void session(HANDLE dev, Brightness &b) {
 		}
 		lastReqPct = (long)req.Percent;
 		lastReqTick = GetTickCount64();
-		planPending = -1;
+		if (planPending >= 0 && sameChange(planPending, planDue - kPlanGraceMs, lastReqPct, lastReqTick))
+			planPending = -1;
 		applied = req.Sequence;
 		return change((int)req.Percent, fmt(L"request %lu", applied).c_str());
 	};
@@ -597,7 +621,7 @@ void session(HANDLE dev, Brightness &b) {
 			waiting = true;
 		}
 
-		unsigned planGeneration = g_planGeneration.load();
+		unsigned planGeneration = latestPlan().generation;
 		ULONGLONG now  = GetTickCount64();
 		ULONGLONG wake = (planPending >= 0) ? planDue : nextHealth;
 		DWORD     wait = (wake > now) ? (DWORD)(wake - now) : 0;
@@ -616,13 +640,17 @@ void session(HANDLE dev, Brightness &b) {
 			continue;
 		}
 		if (w == WAIT_OBJECT_0 + 2) {
-			long      pct  = g_planPct.load();
-			ULONGLONG tick = g_planTick.load();
-			// Ignore a queued plan notification from before this connection
-			// if a newer explicit bridge request has already been delivered.
-			if (tick < sessionStart && lastReqTick) continue;
-			// The same change the driver has just relayed: nothing more to do.
-			if (pct == lastReqPct && tick - lastReqTick < kPlanGraceMs) continue;
+			auto [pct, tick, generation] = latestPlan();
+			if (generation == seen) continue;
+			seen = generation;
+			if (!panel.isOpen()) continue;
+			// Either event can win the wait. A newer, already satisfied plan
+			// also supersedes an older pending step (including a reversal).
+			if (sameChange(pct, tick, lastReqPct, lastReqTick) &&
+			    (planPending < 0 || lastReqTick >= planDue - kPlanGraceMs)) {
+				planPending = -1;
+				continue;
+			}
 			// A held key changes the plan faster than the grace period, and the service then
 			// acts only on the last value. A newer change means the service has passed over
 			// the pending one, so apply it now: the panel steps with the key instead of
@@ -669,7 +697,7 @@ void session(HANDLE dev, Brightness &b) {
 			int actual = panel.toPercent(raw);
 			// A request may have completed during the read. Leave the events
 			// untouched and let the normal wait consume them in priority order.
-			if (epoch != g_resume.load() || planGeneration != g_planGeneration.load() ||
+			if (epoch != g_resume.load() || planGeneration != latestPlan().generation ||
 			    WaitForSingleObject(ov.hEvent, 0) == WAIT_OBJECT_0) {
 				b.invalidate();
 				nextHealth = 0;
@@ -690,7 +718,6 @@ void session(HANDLE dev, Brightness &b) {
 		}
 	}
 
-	if (planPending >= 0 && !g_raw) b.pending = (int)planPending;
 	if (waiting) cancelAndDrain(dev, ov);
 }
 
@@ -744,8 +771,11 @@ bool setWindowsBrightness(int pct) {
 	DWORD rc     = PowerGetActiveScheme(nullptr, &scheme);
 	if (rc == ERROR_SUCCESS) {
 		DWORD v = (DWORD)std::clamp(pct, 0, 100);
-		rc      = PowerWriteACValueIndex(nullptr, scheme, &kVideoSubgroup, &kPlanBrightness, v);
-		if (rc == ERROR_SUCCESS) rc = PowerWriteDCValueIndex(nullptr, scheme, &kVideoSubgroup, &kPlanBrightness, v);
+		SYSTEM_POWER_STATUS power{};
+		if (!GetSystemPowerStatus(&power)) rc = GetLastError();
+		// Battery only when Windows says so: a desktop may report the line as unknown (255).
+		else if (power.ACLineStatus == 0) rc = PowerWriteDCValueIndex(nullptr, scheme, &kVideoSubgroup, &kPlanBrightness, v);
+		else rc = PowerWriteACValueIndex(nullptr, scheme, &kVideoSubgroup, &kPlanBrightness, v);
 		if (rc == ERROR_SUCCESS) rc = PowerSetActiveScheme(nullptr, scheme);
 		LocalFree(scheme);
 	}

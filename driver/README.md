@@ -141,12 +141,35 @@ Earlier, with Studio Brightness++ as the client:
 Not yet tested: other Apple displays, PCs with a built-in display, and the relay across
 a monitor reconnect, sleep or a reboot.
 
+## Standalone recovery over SSH
+
+From an elevated 64-bit shell, run this in a fresh checkout or extracted
+package. Only `driver\uninstall-dev.ps1` and the adjacent `driver\common.ps1`
+are needed. The original release directory, build tools and relay are unnecessary.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\driver\uninstall-dev.ps1 -RemoveCertificate
+$LASTEXITCODE
+```
+
+- **0** means driver removal was verified. Only then follow the instructions
+  for turning off test signing.
+- **3010** means keep test signing on, reboot and repeat the command.
+- **Any other result** means removal failed. Keep test signing on, correct the
+  reported error and retry.
+
+The driver installer saves the monitor settings and certificate ownership in
+`HKLM\SOFTWARE\StudioDisplayBrightness\DriverState`. Without a record,
+`-RemoveCertificate` warns and matches the old test subject. Omit that switch
+to leave machine trust alone. The recovery command leaves the personal signing
+key and the per-user login entry alone.
+
 ## Risks
 
 - **Uninstall before turning test-signing off.** With test-signing off Windows refuses
   the test-signed filter, and a filter that fails to load takes the monitor devnode down
   with it - which is where color profiles, HDR capabilities and EDID hang. Order:
-  `uninstall-dev.ps1`, then `bcdedit /set testsigning off`, then reboot.
+  verify removal with `uninstall-dev.ps1`, then `bcdedit /set testsigning off`, then reboot.
 - **Studio Display (2022) only** (`MONITOR\APPAE3A`). Other Apple displays need their
   monitor hardware ID added to the INF, and testing.
 - **Desktops only.** `BrightnessControl` makes this display the system's one brightness

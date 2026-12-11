@@ -75,6 +75,11 @@ changes every time. The relay watches that setting and applies what the service 
 
 Read [What it costs](#what-it-costs) first.
 
+Use a normal, unpackaged shell. MSIX apps can redirect the login entry and
+AppData. Over SSH or with `-NoStart`, start the relay from the desktop using
+the command printed by the installer, or sign in again. With the display
+disconnected, the driver is staged and the relay waits for it.
+
 ### From a release
 
 The [release package](https://github.com/mthole/studio-display-brightness/releases) has the
@@ -121,6 +126,10 @@ pwsh -File driver\driver-status.ps1
 
 The slider should now be in Settings and Quick Settings, and move the panel.
 
+For a relay-only upgrade, build the relay or extract a new package and run
+`.\scripts\install-relay.ps1 -Upgrade` from its root. It keeps the previous
+binary as `sdb-relay.prev.exe` and preserves the login policy.
+
 ### Automatic brightness
 
 With the driver installed, Settings > System > Display > Brightness gains
@@ -134,7 +143,7 @@ hides it from Windows. To give it back to Windows, in an elevated PowerShell, fr
 repo or the extracted package:
 
 ```powershell
-.\scripts\light-sensor.ps1 -Action Switch    # -Action Revert puts Apple's file back
+.\scripts\light-sensor.ps1 -Action Switch    # -Action Revert restores the previous INF
 ```
 
 If PowerShell refuses to run the script, start it as
@@ -145,9 +154,10 @@ The sensor can go to Windows or to apps, not both.
 ## Uninstall
 
 If you installed from a release, double-click `uninstall.cmd` in the folder you extracted.
-It removes the relay and, after one administrator prompt, the driver and the certificate's
-trust. Then, in an elevated prompt, run `bcdedit /set testsigning off`, reboot, and turn
-Secure Boot back on.
+It verifies driver removal before removing trust and the relay. If it asks
+for a reboot, keep test signing on, reboot and run uninstall again. Only after
+success, run `bcdedit /set testsigning off` elevated, reboot and turn Secure Boot
+back on. See [standalone recovery](driver/README.md#standalone-recovery-over-ssh).
 
 Uninstall first, then turn test signing off. In the other order Windows won't load the
 driver, and the display's entry in Device Manager shows an error until you uninstall or
@@ -156,9 +166,9 @@ turn test signing back on. The picture itself should be unaffected.
 If you installed from source:
 
 ```powershell
-pwsh -File scripts\uninstall-relay.ps1                   # not elevated
 pwsh -File driver\uninstall-dev.ps1 -RemoveCertificate   # elevated
-bcdedit /set testsigning off                             # elevated, then reboot
+# Only after verified success (exit 0), in an ordinary shell
+pwsh -File scripts\uninstall-relay.ps1
 ```
 
 ## What it costs

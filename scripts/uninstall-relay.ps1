@@ -4,22 +4,14 @@
 # The log folder (%LOCALAPPDATA%\StudioDisplayBrightness) is left alone; delete it by hand
 # if you want it gone. The driver is separate: driver\uninstall-dev.ps1.
 $ErrorActionPreference = 'Stop'
-$install = Join-Path $env:LOCALAPPDATA 'Programs\StudioDisplayBrightness'
-$exe     = Join-Path $install 'sdb-relay.exe'
-$runKey  = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-$runName = 'StudioDisplayBrightnessRelay'
-
-if ((Test-Path $exe) -and (Get-Process sdb-relay -ErrorAction SilentlyContinue)) {
-    & $exe stop | Out-Null
-    Start-Sleep -Milliseconds 800
-}
-Get-Process sdb-relay -ErrorAction SilentlyContinue | Stop-Process -Force
-if ((Get-ItemProperty $runKey -ErrorAction SilentlyContinue).$runName) {
+. "$PSScriptRoot\common.ps1"
+Assert-Unpackaged
+Stop-InstalledRelay
+if ((Test-Path $runKey) -and $runName -in (Get-Item $runKey).GetValueNames()) {
     Remove-ItemProperty $runKey -Name $runName
-    'removed the start-at-login entry'
+    Write-Host 'Removed the start-at-login entry.'
 }
-if (Test-Path $install) {
-    Remove-Item $install -Recurse -Force
-    "deleted $install"
+foreach ($file in $exe, (Join-Path $install 'sdb-relay.prev.exe')) {
+    if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
 }
-'The relay is gone. With the driver still installed, the Windows slider now moves without the panel following.'
+Write-Host 'Removed the relay.'

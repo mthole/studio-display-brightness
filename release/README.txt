@@ -26,9 +26,15 @@ The installer makes a signing certificate on your own PC and signs the driver
 with it there. Nothing in this package is signed by anyone else, and no
 certificate from anyone else is added to your PC.
 
+Use an unpackaged shell. Over SSH or with -NoStart, sign in again or use
+the printed command in desktop PowerShell. A disconnected display can be
+plugged in later. For just the relay, run .\scripts\install-relay.ps1 -Upgrade
+from PowerShell in the extracted directory.
+
 Uninstall
 ---------
-Double-click uninstall.cmd. Then, in an elevated prompt:
+Double-click uninstall.cmd. If asked, reboot and run it again. Keep test
+signing on until removal is verified. Only then, in an elevated prompt:
     bcdedit /set testsigning off
 reboot, and turn Secure Boot back on. Do it in that order: with test signing
 off, Windows won't load the driver.

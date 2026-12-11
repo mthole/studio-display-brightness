@@ -13,10 +13,9 @@
     2. Creates a code-signing certificate for this PC, in your own certificate store.
        Its private key cannot be exported and never leaves this account.
     3. Signs the driver and its catalog with that certificate, here on this PC.
-    4. With administrator rights (one prompt): makes a restore point, trusts the
-       certificate, installs the driver and restarts Windows' brightness service.
-    5. Installs the relay for your account and starts it, now and at login.
-    6. Shows the result.
+    4. Stage and verify the relay for your account.
+    5. With administrator rights, install the driver. Undo the relay change
+       if this fails or the prompt is cancelled.
 
   Undo all of it with uninstall.ps1.
 
@@ -24,17 +23,24 @@
   Stop after step 3: make the certificate and sign the driver, install nothing.
 
 .PARAMETER SkipRestorePoint
-  Do not create a System Restore point in step 4.
+  Do not create a System Restore point in step 5.
+
+.PARAMETER NoStart
+  Leave relay startup to the desktop. This is automatic over SSH.
 #>
-param([switch]$PrepareOnly, [switch]$SkipRestorePoint)
+param([switch]$PrepareOnly, [switch]$SkipRestorePoint, [switch]$NoStart)
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $src  = Join-Path $root 'driver\package'
 $out  = Join-Path $root 'driver\out'
+$stageName = 'stage-' + [guid]::NewGuid()
+$out = Join-Path $out $stageName
 $pkg  = Join-Path $out 'SbppMonFilter'
 $cer  = Join-Path $out 'SbppMonFilter-test.cer'
 $log  = Join-Path $out 'install-driver.log'
+. "$root\scripts\common.ps1"
+Assert-Unpackaged
 $certSubject = 'CN=SbppMonFilter Test Signing'
 
 function Step([int]$n, [string]$text) {
@@ -43,11 +49,16 @@ function Step([int]$n, [string]$text) {
 }
 
 # --- 1. Checks ----------------------------------------------------------------
+foreach ($file in 'scripts\install-relay.ps1','driver\install-dev.ps1','driver\common.ps1','elevated.ps1') {
+  if (-not (Test-Path -LiteralPath (Join-Path $root $file))) { throw "Incomplete package: $file" }
+}
 Step 1 'Checking the package, this PC and test-signing mode'
 foreach ($f in 'SbppMonFilter.sys', 'SbppMonFilter.inf', 'SbppMonFilter.cat') {
   if (-not (Test-Path (Join-Path $src $f))) { throw "The package is incomplete: driver\package\$f is missing. Extract the whole zip first." }
 }
 if (-not (Test-Path (Join-Path $root 'bin\sdb-relay.exe'))) { throw 'The package is incomplete: bin\sdb-relay.exe is missing. Extract the whole zip first.' }
+if ((Get-RelayVersion (Join-Path $root 'bin\sdb-relay.exe')) -lt [version]'0.5') { throw 'Invalid relay version.' }
+if (-not $PrepareOnly) { Get-RelayProcess | Out-Null }
 if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
   throw 'This package is for 64-bit Intel/AMD Windows only.'
 }
@@ -83,6 +94,7 @@ Step 2 'Finding or creating this PC''s signing certificate'
 $cert = Get-ChildItem Cert:\CurrentUser\My |
         Where-Object { $_.Subject -eq $certSubject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(7) } |
         Sort-Object NotAfter -Descending | Select-Object -First 1
+$created = -not $cert
 if ($cert) {
   Write-Host ("    using the existing one, thumbprint {0}, expires {1:yyyy-MM-dd}" -f $cert.Thumbprint, $cert.NotAfter)
 } else {
@@ -93,53 +105,57 @@ if ($cert) {
 }
 
 # --- 3. Sign ------------------------------------------------------------------
-Step 3 'Signing the driver and its catalog on this PC'
-if (Test-Path $pkg) { Remove-Item $pkg -Recurse -Force }
-New-Item -ItemType Directory -Force -Path $pkg | Out-Null
-Copy-Item (Join-Path $src '*') $pkg
-foreach ($f in 'SbppMonFilter.sys', 'SbppMonFilter.cat') {
-  $path = Join-Path $pkg $f
-  $sig  = Set-AuthenticodeSignature -FilePath $path -Certificate $cert -HashAlgorithm SHA256
-  # 'UnknownError' is what Windows reports while the certificate is not yet trusted (step 4).
-  if (-not $sig.SignerCertificate -or $sig.SignerCertificate.Thumbprint -ne $cert.Thumbprint -or
-      $sig.Status -notin 'Valid', 'UnknownError') {
-    throw ("Signing {0} failed: {1} {2}" -f $f, $sig.Status, $sig.StatusMessage)
-  }
-  Write-Host ("    signed {0}" -f $f)
-}
-Export-Certificate -Cert $cert -FilePath $cer -Type CERT | Out-Null
-
-if ($PrepareOnly) {
-  Write-Host ''
-  Write-Host "Prepared only (-PrepareOnly). The signed package is in $pkg. Nothing was installed."
-  exit 0
-}
-
-# --- 4. Driver, elevated --------------------------------------------------------
-Step 4 'Installing the driver (Windows will ask for administrator rights)'
-$shell = (Get-Process -Id $PID).Path
-$args4 = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f (Join-Path $root 'elevated.ps1')),
-           '-Script', ('"{0}"' -f (Join-Path $root 'driver\install-dev.ps1')), '-Log', ('"{0}"' -f $log))
-if ($SkipRestorePoint) { $args4 += '-SkipRestorePoint' }
-if (Test-Path $log) { Remove-Item $log -Force }
 try {
-  $p = Start-Process -FilePath $shell -Verb RunAs -ArgumentList $args4 -Wait -PassThru
+  Step 3 'Signing the driver and its catalog on this PC'
+  New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+  foreach ($f in 'SbppMonFilter.sys','SbppMonFilter.inf','SbppMonFilter.cat') {
+    $original = Join-Path $src $f
+    Copy-Item -LiteralPath $original -Destination $pkg
+    if ((Get-FileHash -LiteralPath $original).Hash -ne (Get-FileHash -LiteralPath (Join-Path $pkg $f)).Hash) {
+      throw "Copy failed: $f"
+    }
+  }
+  foreach ($f in 'SbppMonFilter.sys', 'SbppMonFilter.cat') {
+    $path = Join-Path $pkg $f
+    $sig  = Set-AuthenticodeSignature -FilePath $path -Certificate $cert -HashAlgorithm SHA256
+    # 'UnknownError' is what Windows reports while the certificate is not yet trusted (step 5).
+    if (-not $sig.SignerCertificate -or $sig.SignerCertificate.Thumbprint -ne $cert.Thumbprint -or
+        $sig.Status -notin 'Valid', 'UnknownError', 'NotTrusted') {
+      throw ("Signing {0} failed: {1} {2}" -f $f, $sig.Status, $sig.StatusMessage)
+    }
+    Write-Host ("    signed {0}" -f $f)
+  }
+  Export-Certificate -Cert $cert -FilePath $cer -Type CERT | Out-Null
+
+  if ($PrepareOnly) {
+    Write-Host ''
+    Write-Host "Prepared only (-PrepareOnly). The signed package is in $pkg. Nothing was installed."
+    Write-Host "To install this driver later, run driver\install-dev.ps1 -Stage $stageName elevated."
+    exit 0
+  }
+
+  Step 4 'Installing and checking the relay for your account'
+  $shell = (Get-Process -Id $PID).Path
+  $args4 = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f (Join-Path $root 'elevated.ps1')),
+             '-Script', ('"{0}"' -f (Join-Path $root 'driver\install-dev.ps1')), '-Log', ('"{0}"' -f $log), '-Stage', $stageName)
+  if ($created) { $args4 += '-CreatedSigningKey' }
+  if ($SkipRestorePoint) { $args4 += '-SkipRestorePoint' }
+  $result = @{ Code = 1 }
+  & (Join-Path $root 'scripts\install-relay.ps1') -NoStart:$NoStart -DriverStep {
+    Step 5 'Installing the driver (Windows will ask for administrator rights)'
+    $p = Start-Process -FilePath $shell -Verb RunAs -ArgumentList $args4 -Wait -PassThru
+    $result.Code = $p.ExitCode
+    if (Test-Path $log) { Get-Content $log -ErrorAction Continue | Out-Host }
+    if ($result.Code -notin 0,3010) { throw "Driver installation failed (exit $($result.Code)). See $log" }
+  }
+  if ($result.Code -eq 3010) { Write-Warning 'Reboot to finish installation.'; exit 3010 }
+  Write-Host 'Installed. To remove, run uninstall.cmd.'
+  exit 0
 } catch {
-  throw 'The administrator prompt was declined or could not be shown. Nothing was installed. Run install again to retry.'
+  # Keep the log and the signing key. Remove only this attempt's staged files.
+  foreach ($path in $cer, (Join-Path $pkg 'SbppMonFilter.inf'), (Join-Path $pkg 'SbppMonFilter.sys'), (Join-Path $pkg 'SbppMonFilter.cat')) {
+    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -ErrorAction Continue }
+  }
+  if ($created) { Write-Warning "Signing key $($cert.Thumbprint) retained in CurrentUser\My." }
+  throw
 }
-if (Test-Path $log) { Get-Content $log | ForEach-Object { Write-Host ("    | {0}" -f $_) } }
-if ($p.ExitCode -ne 0) {
-  throw ("The driver step failed (exit {0}). The lines above say why. If it was the restore point, run install again with -SkipRestorePoint." -f $p.ExitCode)
-}
-
-# --- 5. Relay -------------------------------------------------------------------
-Step 5 'Installing the relay for your account'
-# The relay's status arrives as one multi-line string: split it so every line is indented.
-& (Join-Path $root 'scripts\install-relay.ps1') | ForEach-Object { "$_" -split "`r?`n" } | ForEach-Object { Write-Host ("    {0}" -f $_) }
-
-# --- 6. Result ------------------------------------------------------------------
-Step 6 'Result'
-& (Join-Path $root 'driver\driver-status.ps1')
-Write-Host ''
-Write-Host 'Done. Settings > System > Display should now show a Brightness slider for the display.'
-Write-Host 'To remove everything, run uninstall.cmd.'

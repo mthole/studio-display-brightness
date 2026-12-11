@@ -1,35 +1,20 @@
 #Requires -RunAsAdministrator
-<#
-.SYNOPSIS
-  Installs the SbppMonFilter driver package built by build-driver.ps1. Run it elevated.
-
-.DESCRIPTION
-  What it changes, in order. Each step says what it is doing as it runs:
-
-    1. Checks that Windows test-signing mode is ON for this boot.
-       It does NOT turn it on - that is a boot security setting, and yours.
-    2. Creates a System Restore point.
-    3. Imports the test certificate (out\SbppMonFilter-test.cer) into
-       LocalMachine\Root and LocalMachine\TrustedPublisher, so Windows trusts
-       the test-signed package and installs it without a prompt.
-    4. Adds the package to the driver store and installs it on the Studio
-       Display monitor devnode (pnputil /add-driver /install).
-    5. Restarts the Display Enhancement Service. It decides which displays have
-       a brightness when it starts, so without this the Settings slider stays
-       grayed out until the next reboot.
-    6. Shows the result: device status, driver stack, service state.
-
-  Undo all of it with uninstall-dev.ps1 (add -RemoveCertificate to also drop
-  the certificate from the machine stores).
-#>
-param([switch]$SkipRestorePoint)
+# Trust and install the test package. With no display attached, leave it staged.
+# Undo with uninstall-dev.ps1 -RemoveCertificate.
+param([hashtable]$Outcome = @{}, [switch]$SkipRestorePoint, [switch]$CreatedSigningKey,
+      [ValidatePattern('^stage-[0-9a-f-]{36}$')][string]$Stage)
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\common.ps1"
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-$pkg  = Join-Path $here 'out\SbppMonFilter'
+$out = Join-Path $here 'out'
+if ($Stage) { $out = Join-Path $out $Stage }
+$pkg  = Join-Path $out 'SbppMonFilter'
 $inf  = Join-Path $pkg 'SbppMonFilter.inf'
-$cer  = Join-Path $here 'out\SbppMonFilter-test.cer'
-foreach ($p in $inf, $cer) {
+$cer  = Join-Path $out 'SbppMonFilter-test.cer'
+$sys = Join-Path $pkg 'SbppMonFilter.sys'
+$cat = Join-Path $pkg 'SbppMonFilter.cat'
+foreach ($p in $inf, $cer, $sys, $cat) {
   if (-not (Test-Path $p)) { throw "missing $p - run build-driver.ps1 first" }
 }
 
@@ -38,30 +23,41 @@ function Step([int]$n, [string]$text) {
   Write-Host ("[{0}] {1}" -f $n, $text) -ForegroundColor Cyan
 }
 
-# --- 1. Test signing ----------------------------------------------------------
-Step 1 'Checking Windows test-signing mode'
-$bcd    = (& bcdedit.exe /enum '{current}') -join "`n"
-$bcdOn  = $bcd -match '(?m)^testsigning\s+Yes'
-$opts   = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control' -Name SystemStartOptions).SystemStartOptions
-$bootOn = $opts -match 'TESTSIGNING'
-$sb     = try { Confirm-SecureBootUEFI } catch { $null }
-Write-Host ("    boot setting: {0}   this boot: {1}   Secure Boot: {2}" -f $(if ($bcdOn) {'on'} else {'off'}),
-            $(if ($bootOn) {'test mode'} else {'normal'}), $(if ($null -eq $sb) {'n/a'} elseif ($sb) {'ON'} else {'off'}))
-if (-not $bootOn) {
-  Write-Host ''
-  if ($bcdOn) {
-    Write-Host '    Test signing is set but this boot is not in test mode. Reboot, then run this again.' -ForegroundColor Yellow
-  } else {
-    Write-Host '    Test signing is OFF. This script does not change boot settings.' -ForegroundColor Yellow
-    Write-Host '    Turn it on yourself (elevated), reboot, then run this again:'
-    Write-Host '        bcdedit /set testsigning on'
-    Write-Host '    While it is on Windows shows a "Test Mode" watermark, and games with kernel'
-    Write-Host '    anti-cheat may refuse to start. Turn it off again with:'
-    Write-Host '        bcdedit /set testsigning off   then reboot (after uninstall-dev.ps1).'
-    if ($sb) { Write-Host '    Secure Boot is ON - bcdedit will refuse until it is disabled in firmware.' -ForegroundColor Yellow }
+Step 1 'Checking this boot, the package and the previous installation'
+$opts = Get-ItemPropertyValue 'HKLM:\SYSTEM\CurrentControlSet\Control' SystemStartOptions
+if ($opts -notmatch 'TESTSIGNING') { throw 'Test signing must be enabled for this boot. No boot settings changed.' }
+if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Use 64-bit PowerShell on x64 Windows.' }
+$c = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $cer
+if ($c.Subject -ne $certSubject -or $c.NotAfter -lt (Get-Date)) { throw 'Unexpected or expired test certificate.' }
+foreach ($file in $sys, $cat) {
+  $sig = Get-AuthenticodeSignature -LiteralPath $file
+  if ($sig.SignerCertificate.Thumbprint -ne $c.Thumbprint -or $sig.Status -notin 'Valid','UnknownError','NotTrusted') {
+    throw "Bad signature or unexpected signer on $file"
   }
-  exit 1
 }
+
+$packages = @(Get-SbppPackages)
+$hadService = Test-Path $serviceKey
+$before = @(Get-SbppMonitors)
+$attached = @($before | Where-Object { $_.Present -and (Test-SbppStack $_) })
+$previous = Read-SbppState
+$state = if ($previous) { Read-SbppState } else { [pscustomobject]@{ Version = 1; Active = $true; Monitors = @(); Certs = @() } }
+# An earlier, completed uninstall may have retained its signing key. Don't
+# carry those keys into a new installation unless we still own machine trust.
+if (-not $state.Active) { $state.Certs = @($state.Certs | Where-Object { $_.Added.Count }) }
+$state.Active = $true
+foreach ($m in $before) {
+  if ($m.Id -in $state.Monitors.Id) { continue }
+  $value = $m.Brightness
+  if ($packages -and $value -eq 3) { $value = $null } # earlier INF, no saved baseline
+  $state.Monitors += [pscustomobject]@{ Id = $m.Id; Driver = $m.Driver; Brightness = $value }
+}
+$present = @($stores | Where-Object { Test-Path -LiteralPath "Cert:\LocalMachine\$_\$($c.Thumbprint)" })
+$record = [pscustomobject]@{
+  Thumbprint = $c.Thumbprint; Present = $present; Added = @(); Created = [bool]$CreatedSigningKey
+}
+$state.Certs += $record
+$hash = (Get-FileHash -LiteralPath $inf).Hash
 
 # --- 2. Restore point ---------------------------------------------------------
 Step 2 'Creating a System Restore point'
@@ -70,14 +66,14 @@ if ($SkipRestorePoint) {
 } else {
   $latest = { Get-CimInstance -Namespace root/default -ClassName SystemRestore -EA SilentlyContinue |
               Sort-Object SequenceNumber | Select-Object -Last 1 }
-  $before = & $latest
+  $lastPoint = & $latest
   $r = Invoke-CimMethod -Namespace root/default -ClassName SystemRestore -MethodName CreateRestorePoint `
          -Arguments @{ Description = 'Before SbppMonFilter'; RestorePointType = [uint32]12; EventType = [uint32]100 }
   if ($r.ReturnValue -ne 0) {
     throw ("CreateRestorePoint returned {0}. Check System Protection on C:, or rerun with -SkipRestorePoint." -f $r.ReturnValue)
   }
   $after = & $latest
-  if ($after -and (-not $before -or $after.SequenceNumber -ne $before.SequenceNumber)) {
+  if ($after -and (-not $lastPoint -or $after.SequenceNumber -ne $lastPoint.SequenceNumber)) {
     Write-Host ("    created restore point #{0}: {1}" -f $after.SequenceNumber, $after.Description)
   } elseif ($after) {
     Write-Host ("    Windows created no new point (it allows one per 24 h). Latest is #{0}: {1} ({2})" -f
@@ -87,53 +83,108 @@ if ($SkipRestorePoint) {
   }
 }
 
-# --- 3. Trust the test certificate -------------------------------------------
-Step 3 'Trusting the test certificate (LocalMachine Root + TrustedPublisher)'
-$c = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $cer
-Write-Host ("    {0}  thumbprint {1}" -f $c.Subject, $c.Thumbprint)
-foreach ($store in 'Root', 'TrustedPublisher') {
-  $have = Get-ChildItem ("Cert:\LocalMachine\{0}" -f $store) | Where-Object { $_.Thumbprint -eq $c.Thumbprint }
-  if ($have) {
-    Write-Host ("    {0}: already present" -f $store)
-  } else {
-    Import-Certificate -FilePath $cer -CertStoreLocation ("Cert:\LocalMachine\{0}" -f $store) | Out-Null
-    Write-Host ("    {0}: imported" -f $store)
+# Keep prior ownership on reinstall. Rollback only undoes this attempt.
+$attempted = $false
+try {
+  Step 3 "Trusting $($c.Thumbprint)"
+  foreach ($store in $stores) {
+    if ($store -in $present) { continue }
+    $record.Added += $store
+    Save-SbppState $state
+    Import-Certificate -FilePath $cer -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
+    if (-not (Test-Path "Cert:\LocalMachine\$store\$($c.Thumbprint)")) { throw "Import failed in $store" }
   }
+  Save-SbppState $state
+  foreach ($file in $sys, $cat) {
+    $sig = Get-AuthenticodeSignature -LiteralPath $file
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne $c.Thumbprint) { throw "Cannot verify $file" }
+  }
+
+  Step 4 'Installing the driver package'
+  $attempted = $true
+  $reboot = Invoke-Pnp @('/add-driver', $inf, '/install')
+  $installed = Get-SbppPackages | Where-Object {
+    $dir = Split-Path -Parent $_.OriginalFileName
+    (Get-FileHash -LiteralPath $_.OriginalFileName).Hash -eq $hash -and
+      (Get-AuthenticodeSignature -LiteralPath (Join-Path $dir 'SbppMonFilter.cat')).SignerCertificate.Thumbprint -eq $c.Thumbprint
+  }
+  if (-not $installed) { throw 'Could not verify the staged INF and catalog signer.' }
+  if ($reboot) {
+    Write-Warning 'Reboot to finish installation, then check driver-status.ps1.'
+    $Outcome.Code = 3010
+    exit 3010
+  }
+
+  Step 5 'Checking the attached monitors'
+  $connected = @(Get-SbppMonitors | Where-Object Present)
+  if (-not $connected) { Write-Host 'Driver staged. Waiting for a Studio Display.' }
+  foreach ($m in $connected) {
+    if ($m.Status -ne 'OK' -or $m.Brightness -ne 3 -or -not (Test-SbppStack $m)) {
+      throw "Driver did not attach correctly to $($m.Id)"
+    }
+  }
+  if ($connected) { Restart-SbppDes }
+} catch {
+  $failure = $_
+  Write-Warning "Installation failed: $failure. Restoring the previous configuration."
+  try {
+    if ($attempted) {
+      foreach ($p in (Get-SbppPackages)) {
+        if ($p.Driver -in $packages.Driver) { continue }
+        if ((Get-FileHash -LiteralPath $p.OriginalFileName).Hash -ne $hash) {
+          throw "Another package appeared during installation: $($p.Driver)"
+        }
+        if (Invoke-Pnp @('/delete-driver', $p.Driver, '/uninstall')) { throw 'Rollback needs a reboot.' }
+      }
+      $remaining = @(Get-SbppPackages)
+      if ($remaining.Count -ne $packages.Count -or ($remaining | Where-Object { $_.Driver -notin $packages.Driver })) {
+        throw 'Driver store differs from the original snapshot.'
+      }
+      foreach ($m in (Get-SbppMonitors)) {
+        $old = $before | Where-Object Id -eq $m.Id
+        if (-not $old -and $packages) { continue }
+        $changed = $m.Brightness -ne $old.Brightness
+        if ($old -or $m.Brightness -eq 3) { Restore-Brightness $m $old.Brightness }
+        foreach ($which in 'Upper','Lower') {
+          if ($m.$which -contains 'SbppMonFilter' -and $old.$which -notcontains 'SbppMonFilter') {
+            [void][SbppDevReg]::RemoveFilter($monitorClass, $m.Id, 'SbppMonFilter', ($which -eq 'Upper'))
+            $changed = $true
+          }
+        }
+        if ($m.Present -and ($changed -or (-not $packages -and (Test-SbppStack $m)))) {
+          if (Invoke-Pnp @('/restart-device', $m.Id)) { throw 'Rollback needs a reboot.' }
+        }
+      }
+      $restored = @(Get-SbppMonitors)
+      foreach ($old in $before) {
+        $m = $restored | Where-Object Id -eq $old.Id
+        if (-not $m -or $m.Brightness -ne $old.Brightness -or
+            ($m.Lower -join '|') -ne ($old.Lower -join '|') -or ($m.Upper -join '|') -ne ($old.Upper -join '|')) {
+          throw "Monitor settings differ on $($old.Id)"
+        }
+      }
+      foreach ($m in $restored) {
+        if ($m.Present -and ((Test-SbppStack $m) -ne ($m.Id -in $attached.Id))) {
+          throw "Driver stack differs on $($m.Id)"
+        }
+      }
+      if (-not $hadService -and -not $packages -and (Test-Path $serviceKey)) {
+        & sc.exe delete SbppMonFilter | Out-Host
+        $rc = $LASTEXITCODE
+        if ($rc -ne 0 -or (Test-Path $serviceKey)) { throw "Service cleanup incomplete (exit $rc)" }
+      }
+    }
+    Remove-SbppTrust @($record)
+    if ($previous) { Save-SbppState $previous }
+    elseif (Test-Path $stateKey) {
+      Remove-ItemProperty -LiteralPath $stateKey -Name DriverState
+      $key = Get-Item -LiteralPath $stateKey
+      if (-not $key.ValueCount -and -not $key.SubKeyCount) { Remove-Item -LiteralPath $stateKey }
+    }
+  } catch {
+    throw "Install failed ($failure). Rollback incomplete: $_ Keep test signing on and check driver-status.ps1."
+  }
+  throw $failure
 }
-
-# --- 4. Install ---------------------------------------------------------------
-Step 4 'Installing the package on the Studio Display monitor devnode'
-$o = & pnputil.exe /add-driver $inf /install 2>&1
-$rc = $LASTEXITCODE
-$o | ForEach-Object { Write-Host ("    {0}" -f $_) }
-if ($rc -eq 3010) {
-  Write-Host '    Windows wants a reboot to finish. Reboot, then run driver-status.ps1.' -ForegroundColor Yellow
-} elseif ($rc -ne 0) {
-  throw "pnputil /add-driver failed (exit $rc)"
-}
-
-# --- 5. Display Enhancement Service ---------------------------------------------
-Step 5 'Restarting the Display Enhancement Service (it adopts the display on start)'
-$des = Get-Service DisplayEnhancementService -EA SilentlyContinue
-if (-not $des) {
-  Write-Host '    not present on this Windows build' -ForegroundColor Yellow
-} elseif ($des.Status -eq 'Running') {
-  Restart-Service DisplayEnhancementService
-  Write-Host '    restarted'
-} else {
-  Write-Host ("    {0} - Windows starts it on demand" -f $des.Status)
-}
-
-# --- 6. Result ----------------------------------------------------------------
-Step 6 'Result'
-$mon = Get-PnpDevice -Class Monitor -PresentOnly | Where-Object { $_.InstanceId -like 'DISPLAY\APPAE3A\*' } | Select-Object -First 1
-if (-not $mon) { throw 'Studio Display monitor devnode (DISPLAY\APPAE3A) not found' }
-$prop = { param($k) (Get-PnpDeviceProperty -InstanceId $mon.InstanceId -KeyName $k -EA SilentlyContinue).Data }
-Write-Host ("    device       : {0}" -f $mon.InstanceId)
-Write-Host ("    status       : {0}   problem code {1}" -f $mon.Status, (& $prop 'DEVPKEY_Device_ProblemCode'))
-Write-Host ("    driver stack : {0}" -f ((& $prop 'DEVPKEY_Device_Stack') -join ', '))
-$svc = Get-CimInstance Win32_SystemDriver -Filter "Name='SbppMonFilter'" -EA SilentlyContinue
-Write-Host ("    service      : {0}" -f $(if ($svc) { "$($svc.State), start=$($svc.StartMode)" } else { 'not present' }))
-
-Write-Host ''
-Write-Host 'Next: start the relay (scripts\install-relay.ps1), then run driver-status.ps1 (no elevation needed).'
+$Outcome.Code = 0
+exit 0

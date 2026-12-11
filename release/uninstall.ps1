@@ -6,14 +6,8 @@
   Run it from an ordinary (not elevated) PowerShell window, or double-click uninstall.cmd.
   It asks for administrator rights once, for the driver step.
 
-    1. Stops the relay, removes it from login and deletes its installed copy.
-    2. With administrator rights: removes the driver, its settings and the
-       certificate from the machine's trusted stores, and restarts Windows'
-       brightness service.
-
-  It does not touch test-signing mode. Turn that off yourself afterwards, elevated:
-      bcdedit /set testsigning off     then reboot, and turn Secure Boot back on.
-  Uninstall first: with test signing off, Windows won't load the driver.
+  If a reboot is requested, reboot and run this again. The relay and trust
+  are left in place until driver removal is verified.
 
 .PARAMETER RemoveSigningKey
   Also delete this PC's signing certificate and its private key from your own
@@ -31,10 +25,11 @@ function Step([int]$n, [string]$text) {
   Write-Host ("[{0}] {1}" -f $n, $text) -ForegroundColor Cyan
 }
 
-Step 1 'Removing the relay'
-& (Join-Path $root 'scripts\uninstall-relay.ps1') | ForEach-Object { "$_" -split "`r?`n" } | ForEach-Object { Write-Host ("    {0}" -f $_) }
-
-Step 2 'Removing the driver (Windows will ask for administrator rights)'
+. "$root\scripts\common.ps1"
+Assert-Unpackaged
+if (-not [Environment]::Is64BitProcess) { throw 'Use 64-bit PowerShell for driver removal.' }
+if (-not (Test-Path "$root\scripts\uninstall-relay.ps1")) { throw 'Missing relay uninstaller.' }
+Step 1 'Removing the driver (Windows will ask for administrator rights)'
 $shell = (Get-Process -Id $PID).Path
 $args2 = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f (Join-Path $root 'elevated.ps1')),
            '-Script', ('"{0}"' -f (Join-Path $root 'driver\uninstall-dev.ps1')), '-Log', ('"{0}"' -f $log), '-RemoveCertificate')
@@ -42,20 +37,32 @@ if (Test-Path $log) { Remove-Item $log -Force }
 try {
   $p = Start-Process -FilePath $shell -Verb RunAs -ArgumentList $args2 -Wait -PassThru
 } catch {
-  throw 'The administrator prompt was declined or could not be shown. The driver is still installed. Run uninstall again to retry.'
+  throw 'The administrator prompt was declined or could not be shown. Relay unchanged. Run uninstall again to retry.'
 }
-if (Test-Path $log) { Get-Content $log | ForEach-Object { Write-Host ("    | {0}" -f $_) } }
-if ($p.ExitCode -ne 0) { throw ("The driver step failed (exit {0}). The lines above say why." -f $p.ExitCode) }
+$rc = $p.ExitCode
+if (Test-Path $log) { Get-Content $log | Out-Host }
+if ($rc -eq 3010) {
+  Write-Warning 'Keep test signing on. Reboot and run uninstall again to verify removal.'
+  exit 3010
+}
+if ($rc -ne 0) { throw "Driver removal failed (exit $rc). Keep test signing on. See $log" }
+
+Step 2 'Removing the relay'
+& (Join-Path $root 'scripts\uninstall-relay.ps1')
 
 if ($RemoveSigningKey) {
-  Step 3 'Deleting this PC''s signing certificate and key'
-  Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq $certSubject } | ForEach-Object {
-    Remove-Item $_.PSPath -DeleteKey
-    Write-Host ("    deleted {0}" -f $_.Thumbprint)
+  # UAC may have used another account. Only touch this user's personal store.
+  $stateKey = 'HKLM:\SOFTWARE\StudioDisplayBrightness'
+  $legacy = -not (Test-Path $stateKey)
+  if ($legacy) { Write-Warning "No install record. Falling back to subject '$certSubject' for private keys." }
+  else { $state = Get-ItemPropertyValue $stateKey DriverState | ConvertFrom-Json }
+  foreach ($c in (Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -eq $certSubject)) {
+    if ($legacy -or $c.Thumbprint -in $state.Certs.Thumbprint) {
+      Remove-Item -LiteralPath $c.PSPath -DeleteKey
+    }
   }
 }
-
-Write-Host ''
 Write-Host 'Removed. Test-signing mode is still on. To turn it off, in an elevated prompt:'
 Write-Host '    bcdedit /set testsigning off'
 Write-Host 'then reboot, and turn Secure Boot back on in your PC''s firmware settings.'
+exit 0
