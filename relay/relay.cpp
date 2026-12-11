@@ -18,14 +18,17 @@
 //   sdb-relay run --raw  the same, without the plan watch: only what the driver relays is
 //                        written. Plan changes Windows never acts on are logged, not applied.
 //   sdb-relay run --no-tray  run with no icon at all
-//   sdb-relay status     print the panel's level and whether the driver and a relay are there
+//   sdb-relay status [--json]  read the relay heartbeat and driver snapshot
 //   sdb-relay set <pct>  write a level straight to the panel (diagnostics; Windows is not told)
-//   sdb-relay stop       ask the running relay to exit
+//   sdb-relay stop [--wait [seconds]]  ask the running relay to exit
+//   sdb-relay version    print the relay version, protocol and build commit
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winioctl.h>
 #include <setupapi.h>
+#include <sddl.h>
+#include <hidclass.h>
 #include <powrprof.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -47,6 +50,7 @@ extern "C" {
 
 #include "sbpp_bridge.h"
 
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "hid.lib")
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "powrprof.lib")
@@ -60,8 +64,37 @@ extern "C" {
 
 namespace {
 
-constexpr wchar_t kInstanceMutex[] = L"Local\\StudioDisplayBrightnessRelay";
-constexpr wchar_t kStopEvent[]     = L"Local\\StudioDisplayBrightnessRelay.Stop";
+static_assert(sizeof(SBPP_REQUEST) == 16);
+static_assert(sizeof(SBPP_REPORT) == 16);
+
+#ifndef SDB_COMMIT
+#define SDB_COMMIT unknown
+#endif
+#define STRINGIFY_IMPL(x) #x
+#define STRINGIFY(x) STRINGIFY_IMPL(x)
+
+class Handle {
+  public:
+	explicit Handle(HANDLE h = nullptr) : h_(h) {}
+	Handle(const Handle &) = delete;
+	Handle &operator=(const Handle &) = delete;
+	~Handle() {
+		DWORD err = GetLastError();
+		reset();
+		SetLastError(err);
+	}
+	HANDLE get() const { return h_; }
+	explicit operator bool() const { return h_ && h_ != INVALID_HANDLE_VALUE; }
+	void reset(HANDLE h = nullptr) {
+		if (*this) CloseHandle(h_);
+		h_ = h;
+	}
+
+  private:
+	HANDLE h_;
+};
+
+HANDLE g_stop = nullptr;   // manual reset, also interrupts pending I/O
 
 // The one display the driver bridges today: Studio Display (2022), USB 05AC:1114.
 constexpr wchar_t kDisplayUsbId[] = L"vid_05ac&pid_1114";
@@ -112,12 +145,18 @@ void print(const wchar_t *fmt, ...) {
 	writeUtf8(g_out, msg);
 }
 
-std::wstring logPath() {
+std::wstring dataDir() {
 	PWSTR base = nullptr;
 	std::wstring dir;
-	if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base))) dir = base;
+	if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base))) return {};
+	dir = base;
 	CoTaskMemFree(base);
-	dir += L"\\StudioDisplayBrightness";
+	return dir + L"\\StudioDisplayBrightness";
+}
+
+std::wstring logPath() {
+	std::wstring dir = dataDir();
+	if (dir.empty()) return {};
 	CreateDirectoryW(dir.c_str(), nullptr);
 	return dir + L"\\relay.log";
 }
@@ -165,16 +204,80 @@ void setLevel(int pct) {
 	if (g_level.exchange(pct) != pct) notifyTray();
 }
 
+// One writer, one small temporary record beside the log. A global page-file mapping
+// would require SeCreateGlobalPrivilege. Readers never open the panel or the bridge.
+struct Snapshot {
+	ULONGLONG tick, read, io;
+	DWORD sessionId, error, protocol;
+	Link link;
+	int level;
+	DWORD tray;
+};
+Handle g_snapshot;
+DWORD g_sessionId = 0;
+ULONGLONG g_lastRead = 0, g_lastIo = 0;   // worker only
+
+std::wstring snapshotPath(bool local) {
+	std::wstring dir = dataDir();
+	if (dir.empty()) return {};
+	return dir + (local ? fmt(L"\\relay-%lu.state", g_sessionId) : L"\\relay.state");
+}
+
+void publish(DWORD error = 0) {
+	if (!g_snapshot) return;
+	Snapshot state{GetTickCount64(), g_lastRead, g_lastIo, g_sessionId, error, SBPP_BRIDGE_VERSION,
+	               (Link)g_link.load(), g_level.load(), g_tray.load() ? 1UL : 0UL};
+	DWORD wrote = 0;
+	SetFilePointer(g_snapshot.get(), 0, nullptr, FILE_BEGIN);
+	if (!WriteFile(g_snapshot.get(), &state, sizeof(state), &wrote, nullptr) || wrote != sizeof(state))
+		logLine(L"writing the relay status failed (%lu)", GetLastError());
+}
+
 /* ------------------------------------------------------------------ panel */
+
+// Keep the caller's buffers and OVERLAPPED alive until the driver completes cancellation.
+// A broken driver must never cause a return into code that reuses outstanding buffers.
+void cancelAndDrain(HANDLE dev, OVERLAPPED &ov) {
+	CancelIoEx(dev, &ov);
+	if (WaitForSingleObject(ov.hEvent, 3000) != WAIT_OBJECT_0) {
+		logLine(L"I/O did not complete after cancellation; terminating the relay");
+		TerminateProcess(GetCurrentProcess(), 1);
+		ExitProcess(1);
+	}
+	DWORD got = 0;
+	GetOverlappedResult(dev, &ov, &got, FALSE);
+}
+
+bool control(HANDLE dev, DWORD code, void *in, DWORD inLen, void *out, DWORD outLen, DWORD &got) {
+	Handle done(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+	if (!done) return false;
+	OVERLAPPED ov{};
+	ov.hEvent = done.get();
+	if (DeviceIoControl(dev, code, in, inLen, out, outLen, &got, &ov)) return true;
+	if (GetLastError() != ERROR_IO_PENDING) return false;
+	HANDLE hs[] = {done.get(), g_stop};
+	DWORD w = WaitForMultipleObjects(g_stop ? 2 : 1, hs, FALSE, 2000);
+	if (w == WAIT_OBJECT_0) return GetOverlappedResult(dev, &ov, &got, FALSE) != FALSE;
+	DWORD err = w == WAIT_TIMEOUT ? ERROR_TIMEOUT : ERROR_OPERATION_ABORTED;
+	if (w == WAIT_FAILED) err = GetLastError();
+	logLine(L"I/O 0x%lx interrupted (%lu); cancelling", code, err);
+	cancelAndDrain(dev, ov);
+	SetLastError(err);
+	return false;
+}
 
 // The display's brightness control: one feature value on its HID "Monitor" collection.
 class Panel {
   public:
+	Panel() = default;
+	Panel(const Panel &) = delete;
+	Panel &operator=(const Panel &) = delete;
 	~Panel() { close(); }
 	bool isOpen() const { return dev_ != INVALID_HANDLE_VALUE; }
 
 	bool open() {
 		close();
+		DWORD error = ERROR_NOT_FOUND;
 		GUID hidGuid;
 		HidD_GetHidGuid(&hidGuid);
 		HDEVINFO set = SetupDiGetClassDevsW(&hidGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
@@ -193,9 +296,10 @@ class Panel {
 			std::wstring lower = path;
 			std::transform(lower.begin(), lower.end(), lower.begin(), towlower);
 			if (lower.find(kDisplayUsbId) == std::wstring::npos) continue;
-			tryOpen(path);
+			tryOpen(path, error);
 		}
 		SetupDiDestroyDeviceInfoList(set);
+		if (!isOpen()) SetLastError(error);
 		return isOpen();
 	}
 
@@ -210,22 +314,29 @@ class Panel {
 		if (!isOpen()) return false;
 		std::vector<BYTE> report(reportLen_, 0);
 		report[0] = reportId_;
-		if (!HidD_GetFeature(dev_, report.data(), reportLen_)) return false;
-		return HidP_GetUsageValue(HidP_Feature, kPageMonitor, link_, kUsageBrightness, raw, prep_,
-		                          reinterpret_cast<PCHAR>(report.data()), reportLen_) == HIDP_STATUS_SUCCESS;
+		if (!readFeature(report)) return false;
+		return readBrightness(report, raw);
 	}
 
 	// Reads the report first and changes only the brightness field, so anything else the
 	// display keeps on the same report goes back as it was.
-	bool set(ULONG raw) {
+	bool set(ULONG raw, int *verified = nullptr) {
 		if (!isOpen()) return false;
 		std::vector<BYTE> report(reportLen_, 0);
 		report[0] = reportId_;
-		if (!HidD_GetFeature(dev_, report.data(), reportLen_)) return false;
+		if (!readFeature(report)) return false;
+		ULONG before = 0;
+		if (!readBrightness(report, &before)) return false;
+		if (verified) *verified = toPercent(before);
 		if (HidP_SetUsageValue(HidP_Feature, kPageMonitor, link_, kUsageBrightness, raw, prep_,
-		                       reinterpret_cast<PCHAR>(report.data()), reportLen_) != HIDP_STATUS_SUCCESS)
+		                       reinterpret_cast<PCHAR>(report.data()), reportLen_) != HIDP_STATUS_SUCCESS) {
+			SetLastError(ERROR_INVALID_DATA);
 			return false;
-		return HidD_SetFeature(dev_, report.data(), reportLen_) != FALSE;
+		}
+		DWORD got = 0;
+		if (!control(dev_, IOCTL_HID_SET_FEATURE, report.data(), reportLen_, nullptr, 0, got)) return false;
+		g_lastIo = GetTickCount64();
+		return true;
 	}
 
 	// Windows speaks percent; the panel's range is linear, so percent -> raw -> percent is exact.
@@ -238,19 +349,42 @@ class Panel {
 		pct = std::clamp(pct, 0, 100);
 		return min_ + (ULONG)std::llround((double)(max_ - min_) * pct / 100.0);
 	}
-	ULONG minRaw() const { return min_; }
-	ULONG maxRaw() const { return max_; }
-	const std::wstring &path() const { return path_; }
 
   private:
-	void tryOpen(const std::wstring &path) {
+	bool readBrightness(std::vector<BYTE> &report, ULONG *raw) {
+		if (HidP_GetUsageValue(HidP_Feature, kPageMonitor, link_, kUsageBrightness, raw, prep_,
+		                       reinterpret_cast<PCHAR>(report.data()), reportLen_) != HIDP_STATUS_SUCCESS) {
+			SetLastError(ERROR_INVALID_DATA);
+			return false;
+		}
+		g_lastRead = GetTickCount64();
+		return true;
+	}
+
+	bool readFeature(std::vector<BYTE> &report) {
+		DWORD got = 0;
+		if (!control(dev_, IOCTL_HID_GET_FEATURE, nullptr, 0, report.data(), reportLen_, got)) return false;
+		// FeatureReportByteLength is the maximum across report IDs. This
+		// brightness report needs at least the 32-bit value and its ID.
+		if (got < sizeof(ULONG) + (reportId_ ? 1UL : 0UL)) {
+			SetLastError(ERROR_INVALID_DATA);
+			return false;
+		}
+		g_lastIo = GetTickCount64();
+		return true;
+	}
+
+	void tryOpen(const std::wstring &path, DWORD &error) {
 		HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-		                       OPEN_EXISTING, 0, nullptr);
-		if (h == INVALID_HANDLE_VALUE) return;
+		                       OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+		if (h == INVALID_HANDLE_VALUE) {
+			if (GetLastError() == ERROR_ACCESS_DENIED) error = ERROR_ACCESS_DENIED;
+			return;
+		}
 		PHIDP_PREPARSED_DATA prep = nullptr;
 		HIDP_CAPS caps{};
 		if (HidD_GetPreparsedData(h, &prep) && HidP_GetCaps(prep, &caps) == HIDP_STATUS_SUCCESS &&
-		    caps.NumberFeatureValueCaps > 0) {
+		    caps.FeatureReportByteLength && caps.NumberFeatureValueCaps > 0) {
 			std::vector<HIDP_VALUE_CAPS> values(caps.NumberFeatureValueCaps);
 			USHORT count = caps.NumberFeatureValueCaps;
 			if (HidP_GetValueCaps(HidP_Feature, values.data(), &count, prep) == HIDP_STATUS_SUCCESS) {
@@ -267,7 +401,6 @@ class Panel {
 					link_      = v.LinkCollection;
 					min_       = (ULONG)v.LogicalMin;
 					max_       = (ULONG)v.LogicalMax;
-					path_      = path;
 					return;
 				}
 			}
@@ -282,7 +415,6 @@ class Panel {
 	USHORT               reportLen_ = 0;
 	USHORT               link_      = 0;
 	ULONG                min_ = 0, max_ = 0;
-	std::wstring         path_;
 };
 
 /* -------------------------------------------------------------- plan watch */
@@ -300,11 +432,12 @@ constexpr GUID kPlanBrightness = {0xaded5e82, 0xb909, 0x4619, {0x99, 0x49, 0xf5,
 // The service normally follows within 100 ms; a held MX Keys key repeats about every 140 ms.
 constexpr ULONGLONG kPlanGraceMs = 150;
 
-HANDLE                 g_stop = nullptr;   // manual reset, named: `sdb-relay stop` sets it
 HANDLE                 g_plan = nullptr;   // auto reset: the plan brightness changed
 std::atomic<long>      g_planPct{-1};      // last plan value seen; -1 until the first report
 std::atomic<ULONGLONG> g_planTick{0};
-std::atomic<bool>      g_connected{false};
+std::atomic<unsigned>  g_resume{0};
+std::atomic<unsigned>  g_planGeneration{0};
+bool g_watchResume = false;
 bool                   g_raw = false;      // --raw: watch the plan setting, but only to log it
 
 ULONG CALLBACK onPlanBrightness(PVOID, ULONG type, PVOID setting) {
@@ -314,16 +447,21 @@ ULONG CALLBACK onPlanBrightness(PVOID, ULONG type, PVOID setting) {
 	long pct  = (long)std::min<DWORD>(*reinterpret_cast<const DWORD *>(s->Data), 100);
 	long prev = g_planPct.exchange(pct);
 	if (prev < 0 || pct == prev) return 0;   // the report on registering, or no change
-	if (!g_connected.load()) return 0;       // without the driver Windows does not own the level
+	// Keep the most recent explicit change even while the bridge is unavailable.
 	g_planTick.store(GetTickCount64());
-	SetEvent(g_plan);
+	++g_planGeneration;
+	if (!SetEvent(g_plan)) logLine(L"signalling a plan change failed (%lu)", GetLastError());
+	return 0;
+}
+
+ULONG CALLBACK onPower(PVOID, ULONG type, PVOID) {
+	if (type == PBT_APMRESUMEAUTOMATIC || type == PBT_APMRESUMESUSPEND) ++g_resume;
 	return 0;
 }
 
 /* ----------------------------------------------------------------- bridge */
 
-// What Windows' monitor driver currently holds, read through the legacy \\.\LCD device. Only
-// logged: on connect the panel is taken as the truth, as it is the thing the user sees.
+// Slider fallback when the relay has no level yet, read through the legacy \\.\LCD device.
 int windowsLevel() {
 	constexpr DWORD kIoctlVideoQueryDisplayBrightness = 0x00230498;   // CTL_CODE(FILE_DEVICE_VIDEO, 0x126, ...)
 	HANDLE lcd = CreateFileW(L"\\\\.\\LCD", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -343,82 +481,108 @@ bool sendReport(HANDLE dev, unsigned long applied, int pct) {
 	r.Percent         = (unsigned long)std::clamp(pct, 0, 100);
 	r.Flags           = SBPP_REPORT_ADJUSTABLE;
 
-	OVERLAPPED ov{};
-	ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	if (!ov.hEvent) return false;
 	DWORD got = 0;
-	BOOL  ok  = DeviceIoControl(dev, IOCTL_SBPP_REPORT_LEVEL, &r, sizeof(r), nullptr, 0, &got, &ov);
-	if (!ok && GetLastError() == ERROR_IO_PENDING) ok = GetOverlappedResult(dev, &ov, &got, TRUE);
-	CloseHandle(ov.hEvent);
-	return ok != FALSE;
+	return control(dev, IOCTL_SBPP_REPORT_LEVEL, &r, sizeof(r), nullptr, 0, got);
 }
 
-// Writes a level to the panel. `level` is the relay's record of where the panel is.
-// Returns false when the panel could not be written (it is closed, to be reopened).
-bool apply(Panel &panel, int pct, int &level, const wchar_t *why) {
-	pct = std::clamp(pct, 0, 100);
-	if (pct == level) {
-		logLine(L"%s: %d%% - panel already there", why, pct);
-		return true;
+// A completed write is useful for deduplication. Only a read can establish the
+// physical fallback level if a subsequent write fails.
+struct Brightness {
+	int level = -1, verified = -1, pending = -1;
+	unsigned resume = 0;
+
+	bool current(int pct) const { return g_watchResume && resume == g_resume.load() && level == pct; }
+	void invalidate() {
+		level = -1;
+		setLevel(-1);
 	}
+};
+
+bool apply(Panel &panel, Brightness &b, int pct, const wchar_t *why) {
+	if (b.current(pct)) return true;
+	unsigned epoch = g_resume.load();
 	ULONG raw = panel.fromPercent(pct);
-	if (!panel.set(raw)) {
+	if (!panel.set(raw, &b.verified)) {
 		DWORD err = GetLastError();
-		// The display may have re-enumerated (sleep, replug): one fresh open, one retry.
-		if (!panel.open() || !panel.set(raw)) {
-			logLine(L"%s: %d%% - writing the panel failed (%lu, then %lu)", why, pct, err, GetLastError());
+		b.invalidate();
+		// A re-enumerated device may have a different logical range.
+		if (WaitForSingleObject(g_stop, 0) != WAIT_TIMEOUT || !panel.open() ||
+		    !panel.set(raw = panel.fromPercent(pct), &b.verified)) {
+			DWORD retry = GetLastError();
+			logLine(L"%s: %d%% - writing the panel failed (%lu, then %lu)", why, pct, err, retry);
 			panel.close();
+			SetLastError(retry);
 			return false;
 		}
 	}
-	logLine(L"%s: %d%% -> %d%% (raw %lu)", why, level, pct, raw);
-	level = pct;
-	setLevel(level);
+	logLine(L"%s: %d%% -> %d%% (raw %lu)", why, b.level, pct, raw);
+	b.resume = epoch;
+	b.level = pct;
 	return true;
 }
 
-// One connected session: returns when the driver or the panel goes away, or on stop.
-void session(HANDLE dev, Panel &panel) {
-	ULONG raw = 0;
-	if (!panel.get(&raw)) {
-		logLine(L"reading the panel failed (%lu); reopening", GetLastError());
-		panel.close();
+bool stopped(DWORD waitMs) { return WaitForSingleObject(g_stop, waitMs) != WAIT_TIMEOUT; }
+
+// Keep draining requests during USB outages. Protocol v1 loses requests made
+// without a bridge client, so keep this connection until the bridge itself goes.
+void session(HANDLE dev, Brightness &b) {
+	Panel panel;
+	Handle ready(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+	if (!ready) {
+		logLine(L"creating the request event failed (%lu)", GetLastError());
 		return;
 	}
-	int           level   = panel.toPercent(raw);
-	unsigned long applied = 0;   // the driver restarts its sequence on every connect
-	logLine(L"connected to the driver; panel at %d%% (raw %lu), Windows holds %d%%", level, raw, windowsLevel());
-	if (!sendReport(dev, applied, level)) return;
-	g_connected.store(true);
-	setLevel(level);
-	setLink(Link::Connected);
-
 	OVERLAPPED ov{};
-	ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	if (!ov.hEvent) return;
-
+	ov.hEvent = ready.get();
 	SBPP_REQUEST req{};
-	bool         waiting     = false;
-	long         lastReqPct  = -1;   // last level the driver relayed, and when
-	ULONGLONG    lastReqTick = 0;
-	long         planPending = -1;   // a plan change waiting out its grace period
-	ULONGLONG    planDue     = 0;
-	ULONGLONG    nextHealth  = GetTickCount64() + 5000;
-
-	auto onRequest = [&](DWORD got) -> bool {
-		if (got < sizeof(SBPP_REQUEST) || req.Version != SBPP_BRIDGE_VERSION) return true;
-		lastReqPct  = (long)req.Percent;
+	bool waiting = false;
+	ULONG applied = 0;
+	long lastReqPct = -1, planPending = -1;
+	ULONGLONG lastReqTick = 0, planDue = 0, nextHealth = 0;
+	const ULONGLONG sessionStart = GetTickCount64();
+	auto missing = [&](DWORD error) {
+		if ((Link)g_link.load() != Link::NoPanel) logLine(L"waiting for the panel");
+		panel.close();
+		b.invalidate();
+		setLink(Link::NoPanel);
+		nextHealth = GetTickCount64() + 3000;
+		publish(error);
+	};
+	auto report = [&](int level) {
+		if (!sendReport(dev, applied, level)) {
+			logLine(L"reporting the panel level failed (%lu)", GetLastError());
+			return false;
+		}
+		setLink(Link::Connected);
+		publish();
+		return true;
+	};
+	auto change = [&](int pct, const wchar_t *why) {
+		if (!panel.isOpen()) {
+			b.pending = pct;
+			return true;
+		}
+		b.pending = -1;
+		if (apply(panel, b, pct, why)) {
+			setLevel(b.level);
+			return report(b.level);
+		}
+		missing(GetLastError());
+		return b.verified < 0 || sendReport(dev, applied, b.verified);
+	};
+	auto onRequest = [&](DWORD got) {
+		if (got != sizeof(req) || req.Version != SBPP_BRIDGE_VERSION || req.Percent > 100 || req.Reserved) {
+			logLine(L"invalid bridge request (size %lu, version %lu)", got, req.Version);
+			return false;
+		}
+		lastReqPct = (long)req.Percent;
 		lastReqTick = GetTickCount64();
-		planPending = -1;   // the service acted on the plan change, with this level
-		wchar_t why[32];
-		swprintf_s(why, L"request %lu", req.Sequence);
-		bool ok = apply(panel, (int)req.Percent, level, why);
+		planPending = -1;
 		applied = req.Sequence;
-		// Always report, so Windows reads the panel's real level even when the write failed.
-		return sendReport(dev, applied, level) && ok;
+		return change((int)req.Percent, fmt(L"request %lu", applied).c_str());
 	};
 
-	for (;;) {
+	while (!stopped(0)) {
 		if (!waiting) {
 			ResetEvent(ov.hEvent);
 			DWORD got = 0;
@@ -433,6 +597,7 @@ void session(HANDLE dev, Panel &panel) {
 			waiting = true;
 		}
 
+		unsigned planGeneration = g_planGeneration.load();
 		ULONGLONG now  = GetTickCount64();
 		ULONGLONG wake = (planPending >= 0) ? planDue : nextHealth;
 		DWORD     wait = (wake > now) ? (DWORD)(wake - now) : 0;
@@ -453,21 +618,23 @@ void session(HANDLE dev, Panel &panel) {
 		if (w == WAIT_OBJECT_0 + 2) {
 			long      pct  = g_planPct.load();
 			ULONGLONG tick = g_planTick.load();
+			// Ignore a queued plan notification from before this connection
+			// if a newer explicit bridge request has already been delivered.
+			if (tick < sessionStart && lastReqTick) continue;
 			// The same change the driver has just relayed: nothing more to do.
 			if (pct == lastReqPct && tick - lastReqTick < kPlanGraceMs) continue;
 			// A held key changes the plan faster than the grace period, and the service then
 			// acts only on the last value. A newer change means the service has passed over
 			// the pending one, so apply it now: the panel steps with the key instead of
 			// jumping to the final level.
-			if (planPending >= 0 && planPending != pct && planPending != level) {
+			if (planPending >= 0 && planPending != pct && !b.current(planPending)) {
 				if (g_raw) {
 					logLine(L"raw: plan change to %ld%% was skipped by the service - not applied", planPending);
 				} else {
-					bool ok = apply(panel, (int)planPending, level, L"plan change the service skipped");
-					if (!sendReport(dev, applied, level) || !ok) break;
+					if (!change((int)planPending, L"plan change the service skipped")) break;
 				}
 			}
-			logLine(L"plan setting now %ld%% (panel %d%%, last request %ld%%)", pct, level, lastReqPct);
+			logLine(L"plan setting now %ld%% (panel %d%%, last request %ld%%)", pct, b.level, lastReqPct);
 			planPending = pct;
 			planDue     = tick + kPlanGraceMs;
 			continue;
@@ -478,53 +645,60 @@ void session(HANDLE dev, Panel &panel) {
 		if (planPending >= 0 && now >= planDue) {
 			long pct    = planPending;
 			planPending = -1;
-			if (pct != level && g_raw) {
-				logLine(L"raw: plan change to %ld%% was dropped by the service - not applied (panel stays %d%%)", pct, level);
-			} else if (pct != level) {
-				// Not a driver request: `applied` stays, the report carries the new level.
-				bool ok = apply(panel, (int)pct, level, L"plan change the service dropped");
-				if (!sendReport(dev, applied, level) || !ok) break;
-			}
+			if (g_raw) {
+				if (!b.current(pct)) logLine(L"raw: dropped plan change to %ld%% - not applied", pct);
+			} else if (!b.current(pct) && !change((int)pct, L"plan change the service dropped")) break;
 			continue;
 		}
 		if (now >= nextHealth) {
-			nextHealth = now + 5000;
-			ULONG r    = 0;
-			if (!panel.get(&r)) {
-				logLine(L"the panel stopped answering (%lu); reopening", GetLastError());
-				panel.close();
-				break;
+			bool reopening = !panel.isOpen();
+			if (reopening && !panel.open()) {
+				missing(GetLastError());
+				continue;
+			}
+			if (reopening) b.invalidate();
+			unsigned epoch = g_resume.load();
+			ULONG raw = 0;
+			if (!panel.get(&raw)) {
+				DWORD error = GetLastError();
+				logLine(L"reading the panel failed (%lu); reopening", error);
+				missing(error);
+				continue;
+			}
+			nextHealth = GetTickCount64() + 5000;
+			int actual = panel.toPercent(raw);
+			// A request may have completed during the read. Leave the events
+			// untouched and let the normal wait consume them in priority order.
+			if (epoch != g_resume.load() || planGeneration != g_planGeneration.load() ||
+			    WaitForSingleObject(ov.hEvent, 0) == WAIT_OBJECT_0) {
+				b.invalidate();
+				nextHealth = 0;
+				continue;
+			}
+			bool changed = b.level != actual || b.resume != epoch;
+			b.resume = epoch;
+			b.verified = b.level = actual;
+			if (b.pending >= 0) {
+				if (!change(b.pending, L"request while disconnected")) break;
+			} else if (changed) {
+				logLine(L"panel reads %d%% (raw %lu)", actual, raw);
+				setLevel(actual);
+				if (!report(actual)) break;
+			} else {
+				publish();
 			}
 		}
 	}
 
-	g_connected.store(false);
-	setLink(Link::NoDriver);
-	if (waiting) {
-		CancelIoEx(dev, &ov);
-		DWORD got = 0;
-		GetOverlappedResult(dev, &ov, &got, TRUE);
-	}
-	CloseHandle(ov.hEvent);
+	if (planPending >= 0 && !g_raw) b.pending = (int)planPending;
+	if (waiting) cancelAndDrain(dev, ov);
 }
 
-bool stopped(DWORD waitMs) { return WaitForSingleObject(g_stop, waitMs) != WAIT_TIMEOUT; }
-
-// The relay itself: reconnects to the panel and the driver until stop. Runs on its own thread.
+// The relay itself: reconnects until stop. Runs on its own thread.
 void relayLoop() {
-	Panel panel;
-	bool  saidNoPanel = false, saidNoDriver = false;
+	Brightness b;
+	bool saidNoDriver = false;
 	while (!stopped(0)) {
-		if (!panel.isOpen() && !panel.open()) {
-			if (!saidNoPanel) logLine(L"no Studio Display brightness control found; waiting for one");
-			saidNoPanel = true;
-			setLink(Link::NoPanel);
-			stopped(3000);
-			continue;
-		}
-		if (saidNoPanel) logLine(L"display found");
-		saidNoPanel = false;
-
 		HANDLE dev = CreateFileW(SBPP_BRIDGE_USER_PATH, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
 		                         FILE_FLAG_OVERLAPPED, nullptr);
 		if (dev == INVALID_HANDLE_VALUE) {
@@ -536,12 +710,16 @@ void relayLoop() {
 				        err);
 			saidNoDriver = true;
 			setLink(Link::NoDriver);
+			publish(err);
 			stopped(3000);
 			continue;
 		}
 		saidNoDriver = false;
 
-		session(dev, panel);
+		session(dev, b);
+		b.invalidate();
+		setLink(Link::NoDriver);
+		publish();
 		CloseHandle(dev);
 		logLine(L"disconnected from the driver");
 		stopped(2000);   // back off before reconnecting
@@ -550,8 +728,6 @@ void relayLoop() {
 
 DWORD WINAPI relayThread(LPVOID) {
 	relayLoop();
-	HWND h = g_tray.load();   // `sdb-relay stop`: take the icon down with it
-	if (h) PostMessageW(h, WM_CLOSE, 0, 0);
 	return 0;
 }
 
@@ -584,8 +760,7 @@ UINT  g_taskbarCreated = 0;   // Explorer restarted: the icon has to be added ag
 HICON g_iconLive = nullptr, g_iconWait = nullptr;
 bool  g_restart  = false;
 
-// A small sun, drawn here so the program needs no resource file. Amber and filled while the
-// relay is connected to the driver; grey and hollow while it waits for the display or driver.
+// A small sun, drawn in code. Amber and filled while the relay is connected to the driver; grey and hollow while it waits for the display or driver.
 HICON makeIcon(int size, bool live) {
 	BITMAPV5HEADER bi{};
 	bi.bV5Size        = sizeof(bi);
@@ -887,16 +1062,102 @@ HWND createTray() {
 	return wnd;
 }
 
+enum ExitCode { Failed = 1, Usage = 2, NotRunning = 3, NoPanel = 4, NoDriver = 5, Denied = 6, Stale = 7 };
+
+DWORD userSid(std::wstring &sid) {
+	HANDLE h = nullptr;
+	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &h)) return GetLastError();
+	Handle token(h);
+	DWORD size = 0;
+	GetTokenInformation(h, TokenUser, nullptr, 0, &size);
+	if (!size) return GetLastError();
+	std::vector<BYTE> buf(size);
+	if (!GetTokenInformation(h, TokenUser, buf.data(), size, &size)) return GetLastError();
+	LPWSTR str = nullptr;
+	if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER *>(buf.data())->User.Sid, &str)) return GetLastError();
+	sid = str;
+	LocalFree(str);
+	return ERROR_SUCCESS;
+}
+
+std::wstring instanceName(const std::wstring &sid, bool local) {
+	return (local ? L"Local\\StudioDisplayBrightnessRelay." : L"Global\\StudioDisplayBrightnessRelay.") + sid;
+}
+
+DWORD relayRunning(std::wstring &name) {
+	std::wstring sid;
+	DWORD err = userSid(sid);
+	if (err) return err;
+	DWORD globalError = ERROR_FILE_NOT_FOUND;
+	for (bool local : {false, true}) {
+		name = instanceName(sid, local);
+		Handle mutex(OpenMutexW(SYNCHRONIZE, FALSE, name.c_str()));
+		if (mutex) return ERROR_SUCCESS;
+		err = GetLastError();
+		if (!local) globalError = err;
+	}
+	return globalError != ERROR_FILE_NOT_FOUND ? globalError : err;
+}
+
+DWORD createInstance(const std::wstring &name, SECURITY_ATTRIBUTES &sa, Handle &mutex, Handle &stop) {
+	SetLastError(ERROR_SUCCESS);
+	mutex.reset(CreateMutexW(&sa, FALSE, name.c_str()));
+	DWORD err = GetLastError();
+	if (!mutex || err == ERROR_ALREADY_EXISTS) return err;
+	SetLastError(ERROR_SUCCESS);
+	stop.reset(CreateEventW(&sa, TRUE, FALSE, (name + L".Stop").c_str()));
+	err = GetLastError();
+	if (!stop || err == ERROR_ALREADY_EXISTS) return err;
+	return ERROR_SUCCESS;
+}
+
 int run(bool tray) {
-	HANDLE mutex = CreateMutexW(nullptr, TRUE, kInstanceMutex);
-	if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+	std::wstring sid;
+	DWORD err = userSid(sid);
+	if (err) {
+		print(L"Cannot read the user SID (%lu)", err);
+		return err == ERROR_ACCESS_DENIED ? Denied : Failed;
+	}
+	std::wstring acl = L"D:P(A;;GA;;;" + sid + L")(A;;GA;;;SY)(A;;GA;;;BA)";
+	SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, FALSE};
+	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(), SDDL_REVISION_1,
+	                                                         &sa.lpSecurityDescriptor, nullptr)) {
+		print(L"Cannot secure the relay objects (%lu)", GetLastError());
+		return Failed;
+	}
+	Handle mutex, stop;
+	// The mutex is an existence marker. Close it last, even on partial startup.
+	DWORD globalError = createInstance(instanceName(sid, false), sa, mutex, stop);
+	bool local = globalError && globalError != ERROR_ALREADY_EXISTS;
+	err = globalError;
+	if (local) {
+		mutex.reset();
+		err = createInstance(instanceName(sid, true), sa, mutex, stop);
+	}
+	LocalFree(sa.lpSecurityDescriptor);
+	if (err == ERROR_ALREADY_EXISTS && !stop) {
 		print(L"A relay is already running.");
-		return 1;
+		return Failed;
 	}
 	openLog();
-	g_stop = CreateEventW(nullptr, TRUE, FALSE, kStopEvent);
-	g_plan = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-	if (!g_stop || !g_plan) return 1;
+	Handle log(g_log);
+	if (local) logLine(L"Global relay objects failed (%lu); falling back to Local", globalError);
+	if (err == ERROR_ALREADY_EXISTS) {
+		logLine(L"refusing to reuse a pre-existing stop event (possibly already signalled)");
+		return Failed;
+	}
+	if (err) {
+		logLine(L"creating the relay objects failed (%lu)", err);
+		return err == ERROR_ACCESS_DENIED ? Denied : Failed;
+	}
+	g_stop = stop.get();
+	Handle plan(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+	if (!plan) return Failed;
+	g_plan = plan.get();
+	ProcessIdToSessionId(GetCurrentProcessId(), &g_sessionId);
+	g_snapshot.reset(CreateFileW(snapshotPath(local).c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
+	                             nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr));
+	if (!g_snapshot) logLine(L"creating the relay status file failed (%lu)", GetLastError());
 	logLine(L"sdb-relay started (pid %lu)%s%s", GetCurrentProcessId(),
 	        g_raw ? L", raw mode: plan changes are logged, never applied" : L"", tray ? L"" : L", no tray icon");
 
@@ -906,28 +1167,64 @@ int run(bool tray) {
 	DWORD rc = PowerSettingRegisterNotification(&planGuid, DEVICE_NOTIFY_CALLBACK, &sub, &planNotify);
 	if (rc != ERROR_SUCCESS) logLine(L"watching the plan brightness failed (%lu); dropped key presses will stay dropped", rc);
 
-	HWND   wnd    = tray ? createTray() : nullptr;
-	HANDLE worker = CreateThread(nullptr, 0, relayThread, nullptr, 0, nullptr);
+	HPOWERNOTIFY powerNotify = nullptr;
+	DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS power{onPower, nullptr};
+	rc = PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK, &power, &powerNotify);
+	g_watchResume = rc == ERROR_SUCCESS;
+	if (rc) logLine(L"registering resume notifications failed (%lu); disabling write deduplication", rc);
+
+	HWND wnd = tray ? createTray() : nullptr;
+	publish();
+	Handle worker(CreateThread(nullptr, 0, relayThread, nullptr, 0, nullptr));
+	int result = 0;
 	if (!worker) {
 		logLine(L"starting the relay thread failed (%lu)", GetLastError());
 		if (wnd) DestroyWindow(wnd);
-	} else if (wnd) {
-		MSG msg;
-		while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-			TranslateMessage(&msg);
-			DispatchMessageW(&msg);
+		result = Failed;
+	} else {
+		// Headless and tray modes both wait for stop or worker exit. Only the
+		// window's quit message asks us to initiate shutdown.
+		HANDLE hs[] = {worker.get(), g_stop};
+		for (;;) {
+			DWORD w = wnd ? MsgWaitForMultipleObjectsEx(2, hs, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+			              : WaitForMultipleObjects(2, hs, FALSE, INFINITE);
+			if (w == WAIT_OBJECT_0 || w == WAIT_OBJECT_0 + 1) break;
+			if (w == WAIT_OBJECT_0 + 2) {
+				MSG msg;
+				if (!PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) continue;
+				if (msg.message != WM_QUIT) {
+					TranslateMessage(&msg);
+					DispatchMessageW(&msg);
+					continue;
+				}
+			} else {
+				logLine(L"waiting for shutdown failed (%lu)", GetLastError());
+				result = Failed;
+			}
+			if (!SetEvent(g_stop)) {
+				logLine(L"signalling shutdown failed (%lu)", GetLastError());
+				result = Failed;
+			}
+			break;
 		}
-	}
-	SetEvent(g_stop);   // the icon was closed: Quit or Restart
-	if (worker) {
-		WaitForSingleObject(worker, INFINITE);
-		CloseHandle(worker);
+		if (g_tray.load()) DestroyWindow(wnd);
+		if (WaitForSingleObject(worker.get(), 8000) != WAIT_OBJECT_0) {
+			logLine(L"worker did not exit within 8 seconds; terminating without restart");
+			TerminateProcess(GetCurrentProcess(), Failed);
+			ExitProcess(Failed);
+		}
+		worker.reset();
 	}
 
+	if (powerNotify) PowerUnregisterSuspendResumeNotification(powerNotify);
 	if (planNotify) PowerSettingUnregisterNotification(planNotify);
 	logLine(L"sdb-relay stopped");
-	ReleaseMutex(mutex);
-	CloseHandle(mutex);
+	g_snapshot.reset();
+	stop.reset();
+	plan.reset();
+	log.reset();
+	g_log = INVALID_HANDLE_VALUE;
+	mutex.reset();
 
 	if (g_restart) {
 		// Same program, same arguments. The old instance's mutex and driver handle are
@@ -941,43 +1238,84 @@ int run(bool tray) {
 			CloseHandle(pi.hThread);
 			CloseHandle(pi.hProcess);
 		} else {
-			logLine(L"tray: starting the relay again failed (%lu)", GetLastError());
+			print(L"tray: starting the relay again failed (%lu)", GetLastError());
+			return Failed;
 		}
 	}
-	return 0;
+	return result;
 }
 
-bool relayRunning() {
-	HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, kInstanceMutex);
-	if (!m) return false;
-	CloseHandle(m);
-	return true;
+DWORD readSnapshot(bool local, Snapshot &s) {
+	ProcessIdToSessionId(GetCurrentProcessId(), &g_sessionId);
+	Handle file(CreateFileW(snapshotPath(local).c_str(), GENERIC_READ,
+	                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr));
+	if (!file) return GetLastError();
+	DWORD got = 0;
+	if (!ReadFile(file.get(), &s, sizeof(s), &got, nullptr)) return GetLastError();
+	return got == sizeof(s) ? ERROR_SUCCESS : ERROR_INVALID_DATA;
 }
 
-int status() {
-	Panel panel;
-	if (panel.open()) {
-		ULONG raw = 0;
-		if (panel.get(&raw))
-			print(L"panel   : %d%% (raw %lu, range %lu..%lu)", panel.toPercent(raw), raw, panel.minRaw(), panel.maxRaw());
-		else
-			print(L"panel   : found, but reading it failed (%lu)", GetLastError());
-	} else {
-		print(L"panel   : no Studio Display brightness control found");
+const wchar_t *boolean(bool v) { return v ? L"true" : L"false"; }
+
+int status(bool json) {
+	std::wstring name;
+	DWORD err = relayRunning(name);
+	Snapshot s{};
+	DWORD state = err ? err : readSnapshot(name.starts_with(L"Local\\"), s);
+	constexpr wchar_t key[] = L"SYSTEM\\CurrentControlSet\\Services\\SbppMonFilter\\Parameters";
+	DWORD client = 0, size = sizeof(client);
+	LSTATUS reg = RegGetValueW(HKEY_LOCAL_MACHINE, key, L"ClientConnected", RRF_RT_REG_DWORD, nullptr, &client, &size);
+	// Registry data can outlive an attachment. Check the DOS link without opening it.
+	wchar_t target[512];
+	DWORD bridge = QueryDosDeviceW(L"SbppBridge", target, _countof(target)) ? ERROR_SUCCESS : GetLastError();
+	ULONGLONG now = GetTickCount64();
+	bool fresh = !state && now - s.tick <= 15000;
+	int result = 0;
+	if (state == ERROR_ACCESS_DENIED || reg == ERROR_ACCESS_DENIED || bridge == ERROR_ACCESS_DENIED ||
+	    (fresh && s.error == ERROR_ACCESS_DENIED)) result = Denied;
+	else if (err == ERROR_FILE_NOT_FOUND) result = NotRunning;
+	else if (err) result = Failed;
+	else if (!fresh) result = Stale;
+	else if (s.link == Link::NoPanel || s.link == Link::Starting) result = NoPanel;
+	else if (bridge || reg || !client || s.link != Link::Connected) result = NoDriver;
+	else if (!s.io || now - s.io > 15000) result = Stale;
+
+	std::wstring relay, driver, panel;
+	if (!err || err == ERROR_FILE_NOT_FOUND) relay = fmt(L"\"running\":%s", boolean(!err));
+	if (!state) relay += fmt(L",\"sessionId\":%lu,\"tray\":%s", s.sessionId, boolean(s.tray != 0));
+	if (!bridge) driver = L"\"loaded\":true";
+	if (!reg) {
+		if (!driver.empty()) driver += L",";
+		driver += fmt(L"\"connected\":%s", boolean(client != 0));
 	}
-	print(L"windows : %d%%", windowsLevel());
-	print(L"relay   : %s", relayRunning() ? L"running" : L"not running");
-	HANDLE dev = CreateFileW(SBPP_BRIDGE_USER_PATH, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-	DWORD  err = GetLastError();
-	if (dev != INVALID_HANDLE_VALUE) {
-		CloseHandle(dev);
-		print(L"driver  : present, no client connected");
-	} else if (err == ERROR_FILE_NOT_FOUND) {
-		print(L"driver  : not present");
-	} else {
-		print(L"driver  : present, a client is connected (%lu)", err);
+	if (fresh && s.link == Link::Connected && !bridge && !reg && client)
+		driver += fmt(L",\"protocol\":%lu", s.protocol);
+	if (fresh && (s.link == Link::Connected || s.link == Link::NoPanel)) {
+		panel = fmt(L"\"present\":%s", boolean(s.link == Link::Connected));
+		if (s.level >= 0) panel += fmt(L",\"brightness\":%d", s.level);
 	}
-	return 0;
+	if (!state && s.read) {
+		if (!panel.empty()) panel += L",";
+		panel += fmt(L"\"lastSuccessfulReadSecondsAgo\":%llu", (now - s.read) / 1000);
+	}
+	if (!state && s.io) {
+		if (!panel.empty()) panel += L",";
+		panel += fmt(L"\"lastSuccessfulIoSecondsAgo\":%llu", (now - s.io) / 1000);
+	}
+	if (json) {
+		print(L"{\"relay\":{%s},\"driver\":{%s},\"panel\":{%s},\"windows\":{}}",
+		      relay.c_str(), driver.c_str(), panel.c_str());
+	} else {
+		constexpr const wchar_t *messages[] = {L"healthy", L"relay lookup failed", L"usage", L"relay not running",
+		                                       L"waiting for hardware", L"driver unavailable", L"access denied",
+		                                       L"relay status missing or stale"};
+		print(L"%s", messages[result]);
+		if (!state) print(L"relay session %lu, tray %s", s.sessionId, boolean(s.tray != 0));
+		if (!reg) print(L"driver client connected %s", boolean(client != 0));
+		if (fresh && s.level >= 0) print(L"panel %d%%", s.level);
+		if (!state && s.io) print(L"last successful panel I/O %llu seconds ago", (now - s.io) / 1000);
+	}
+	return result;
 }
 
 int setPanel(int pct) {
@@ -991,21 +1329,113 @@ int setPanel(int pct) {
 		print(L"writing the panel failed (%lu)", GetLastError());
 		return 1;
 	}
-	panel.get(&back);
+	if (!panel.get(&back)) {
+		print(L"reading the panel back failed (%lu)", GetLastError());
+		return Failed;
+	}
 	print(L"set %d%% (raw %lu); panel now reads raw %lu (%d%%)", pct, raw, back, panel.toPercent(back));
-	return 0;
+	return panel.toPercent(back) == pct ? 0 : Failed;
 }
 
-int stopRelay() {
-	HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, kStopEvent);
-	if (!ev) {
+int stopRelay(int seconds) {
+	std::wstring name;
+	DWORD err = relayRunning(name);
+	if (!err) {
+		Handle stop(OpenEventW(EVENT_MODIFY_STATE, FALSE, (name + L".Stop").c_str()));
+		if (!stop || !SetEvent(stop.get())) {
+			err = GetLastError();
+			print(L"cannot signal stop (%lu)", err);
+			return err == ERROR_ACCESS_DENIED ? Denied : Failed;
+		}
+	} else if (err == ERROR_FILE_NOT_FOUND) {
 		print(L"no relay is running");
-		return 1;
+		return NotRunning;
+	} else {
+		print(L"cannot check relay instance (%lu)", err);
+		return err == ERROR_ACCESS_DENIED ? Denied : Failed;
 	}
-	SetEvent(ev);
-	CloseHandle(ev);
 	print(L"asked the relay to stop");
-	return 0;
+	if (!seconds) return 0;
+	ULONGLONG end = GetTickCount64() + (DWORD)seconds * 1000;
+	for (;;) {
+		// Never keep the marker alive while sleeping.
+		Handle mutex(OpenMutexW(SYNCHRONIZE, FALSE, name.c_str()));
+		if (!mutex) {
+			err = GetLastError();
+			if (err == ERROR_FILE_NOT_FOUND) return 0;
+			print(L"cannot check shutdown (%lu)", err);
+			return err == ERROR_ACCESS_DENIED ? Denied : Failed;
+		}
+		mutex.reset();
+		if (GetTickCount64() >= end) {
+			print(L"timed out waiting for relay shutdown");
+			return Stale;
+		}
+		Sleep(50);
+	}
+}
+
+constexpr bool number(const wchar_t *s, int limit, int &n) {
+	if (!*s) return false;
+	n = 0;
+	for (; *s; ++s) {
+		if (*s < L'0' || *s > L'9') return false;
+		n = n * 10 + (*s - L'0');
+		if (n > limit) return false;
+	}
+	return true;
+}
+
+static_assert([] {
+	int n = 0;
+	return number(L"0", 100, n) && n == 0 && number(L"100", 100, n) && n == 100 &&
+	       !number(L"101", 100, n) && !number(L"-1", 100, n) && !number(L"nonsense", 100, n) &&
+	       !number(L"", 100, n) && !number(L"1%", 100, n) && !number(L"4294967296", 300, n);
+}());
+
+int usage() {
+	print(L"usage: sdb-relay [run [--raw] [--no-tray] | status [--json] | set <0..100> | stop [--wait [1..300]] | version | --help]");
+	print(L"No arguments starts the tray relay. Stop waits in seconds (default 10 with --wait).");
+	print(L"Exit codes: 0 success/healthy, 1 failure, 2 usage, 3 relay not running, 4 waiting for hardware,");
+	print(L"            5 driver unavailable, 6 access denied, 7 stale/missing status or stop timeout.");
+	return Usage;
+}
+
+int command(int argc, LPWSTR *argv) {
+	if (argc == 1) return run(true);
+	std::wstring cmd = argv[1];
+	int n = 0;
+	if (cmd == L"--help" && argc == 2) {
+		usage();
+		return 0;
+	}
+	if (cmd == L"version" && argc == 2) {
+		print(L"sdb-relay 0.5.0, bridge protocol %d, commit %hs", SBPP_BRIDGE_VERSION, STRINGIFY(SDB_COMMIT));
+		return 0;
+	}
+	if (cmd == L"run") {
+		bool tray = true;
+		for (int i = 2; i < argc; ++i) {
+			std::wstring flag = argv[i];
+			if (flag == L"--raw" && !g_raw) g_raw = true;
+			else if (flag == L"--no-tray" && tray) tray = false;
+			else return usage();
+		}
+		return run(tray);
+	}
+	if (cmd == L"status") {
+		if (argc == 2) return status(false);
+		if (argc == 3 && !wcscmp(argv[2], L"--json")) return status(true);
+	}
+	if (cmd == L"stop") {
+		if (argc == 2) return stopRelay(0);
+		if (argc >= 3 && !wcscmp(argv[2], L"--wait")) {
+			if (argc == 3) return stopRelay(10);
+			if (argc == 4 && number(argv[3], 300, n) && n) return stopRelay(n);
+		}
+	}
+	if (cmd == L"set" && argc == 3 && number(argv[2], 100, n)) return setPanel(n);
+	return usage();
 }
 
 } // namespace
@@ -1017,23 +1447,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
 	int     argc = 0;
 	LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-	std::wstring cmd = L"run";
-	std::wstring value;   // the first argument after the command
-	bool         haveCmd = false;
-	bool         tray    = true;
-	for (int i = 1; argv && i < argc; ++i) {
-		std::wstring a = argv[i];
-		if (a == L"--raw") g_raw = true;
-		else if (a == L"--no-tray") tray = false;
-		else if (!haveCmd) { cmd = a; haveCmd = true; }
-		else if (value.empty()) value = a;
-	}
-	int rc = 2;
-	if (cmd == L"run") rc = run(tray);
-	else if (cmd == L"status") rc = status();
-	else if (cmd == L"stop") rc = stopRelay();
-	else if (cmd == L"set" && !value.empty()) rc = setPanel(_wtoi(value.c_str()));
-	else print(L"usage: sdb-relay [run [--raw] [--no-tray] | status | set <percent> | stop]");
-	if (argv) LocalFree(argv);
+	if (!argv || argc < 1) return Failed;
+	int rc = command(argc, argv);
+	LocalFree(argv);
 	return rc;
 }
