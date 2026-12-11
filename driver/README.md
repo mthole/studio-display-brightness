@@ -85,11 +85,15 @@ Settings / Quick Settings          Logi Options+, scripts      legacy \\.\LCD
   itself always changes, so the relay watches it (`PowerSettingRegisterNotification`) and
   applies what the service dropped; when the service does apply a request, the driver's
   `_BCM` and the plan change carry the same level and the second is a no-op.
-- **Monitor reconnects.** The filter fails the relay's pended wait when its monitor goes
-  away, so the relay reconnects; the new filter instance retries creating
-  `\\.\SbppBridge` until the old one's name is free.
-- **One client.** The control device is exclusive: one program at a time. SYSTEM,
-  Administrators and the interactive user may open it.
+- **Monitor reconnects.** The filter cancels the relay's wait when its monitor goes
+  away. If the old handle still holds the name, the new filter retries creating
+  `\\.\SbppBridge` after 500 ms, doubling the delay up to 30 seconds and continuing
+  while attached. Each attachment has its own generation, so an old handle cannot
+  report a level to the new one.
+- **One client.** Only the file object that opened the exclusive control device can
+  wait or report. It can have one wait outstanding. A second gets `STATUS_DEVICE_BUSY`.
+  Protocol v1 reports accept 0..100 percent and only the `SBPP_REPORT_ADJUSTABLE` flag
+  bit. The driver sets the request's reserved field to zero.
 - **Fail open.** If any part of the setup fails, the filter stays attached as a pure
   pass-through. It never fails the monitor devnode.
 - **One display.** The first matching monitor is bridged; a second Studio Display stays
@@ -98,6 +102,17 @@ Settings / Quick Settings          Logi Options+, scripts      legacy \\.\LCD
 The kernel side has no HID code at all. The relay owns the HID device, and does the
 matching the driver cannot: the monitor devnode and the display's USB interfaces sit in
 different PnP containers.
+
+### Who can use the bridge
+
+The device grants SYSTEM and Administrators full access and interactive users read
+and write access (`D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)`). The relay needs both
+rights to use the IOCTLs from an ordinary, unelevated desktop session.
+
+This assumes you trust the interactive users and their applications. Any of them
+can open the bridge first, keep the relay out, receive brightness requests and
+report a false level to Windows. The driver does not authenticate the executable
+or select a particular session. Duplicated handles share the same file object.
 
 ## Files
 

@@ -34,8 +34,8 @@
  *   - Only _BCL, _BQC and _BCM are answered. Everything else, including input
  *     that does not parse, is passed down untouched.
  *   - PASSIVE_LEVEL throughout (devices are ExecutionLevelPassive), one wait
- *     lock. The ACPI notify callbacks may come at DISPATCH_LEVEL and only use
- *     interlocked operations.
+ *     lock. At DISPATCH_LEVEL the ACPI notify callbacks only update their
+ *     own filter's registration, with interlocked operations.
  *
  * Diagnostics: TraceLogging provider "StudioBrightnessPlusPlus.SbppMonFilter"
  * {c43e7bfe-0d43-589f-3d47-c8b80e7a7919} (driver\capture-trace.ps1), plus a
@@ -105,20 +105,21 @@ static ULONG g_BclValues[SBPP_BCL_COUNT];
 /*
  * When the monitor devnode restarts while the app holds \\.\SbppBridge open,
  * the old control device keeps its name until the app closes its handle, so
- * creating the new one fails with STATUS_OBJECT_NAME_COLLISION. Retry every
- * 500 ms for up to a minute.
+ * creating the new one fails with STATUS_OBJECT_NAME_COLLISION. Back off to
+ * one try every 30 seconds, for as long as the monitor stays attached.
  */
-#define SBPP_CONTROL_RETRY_MS    500
-#define SBPP_CONTROL_RETRY_LIMIT 120
+#define SBPP_CONTROL_RETRY_MS     500u
+#define SBPP_CONTROL_RETRY_MAX_MS 30000u
 
 /* ---- State ---------------------------------------------------------------- */
 
 typedef struct _SBPP_BRIDGE {
     WDFWAITLOCK Lock;            /* NULL: bridge disabled, filter is pass-through */
     WDFDEVICE   FilterDevice;    /* the one bridged monitor */
+    ULONGLONG   Generation;      /* new on each attach; NULL FilterDevice retires it */
     WDFDEVICE   ControlDevice;   /* \Device\SbppBridge */
     WDFQUEUE    WaitQueue;       /* pended IOCTL_SBPP_WAIT_REQUEST (manual queue) */
-    BOOLEAN     ClientConnected;
+    WDFFILEOBJECT Client;
     BOOLEAN     PendingValid;
     UCHAR       Level;           /* what _BQC returns */
     UCHAR       PendingPercent;
@@ -133,16 +134,23 @@ static SBPP_BRIDGE g_Bridge;
  * ACPI_INTERFACE_STANDARD2. Stored so the registration succeeds; nothing in
  * this design needs to raise a notification.
  */
-static PVOID volatile g_NotifyHandler;
-static PVOID volatile g_NotifyContext;
+typedef struct _SBPP_FILTER_CONTEXT {
+    ULONGLONG Generation;
+    PVOID volatile NotifyHandler;
+    PVOID volatile NotifyContext;
+} SBPP_FILTER_CONTEXT, *PSBPP_FILTER_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SBPP_FILTER_CONTEXT, SbppFilterGetContext)
 
 typedef struct _SBPP_CONTROL_CONTEXT {
-    WDFQUEUE WaitQueue;
+    ULONGLONG Generation;
 } SBPP_CONTROL_CONTEXT, *PSBPP_CONTROL_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(SBPP_CONTROL_CONTEXT, SbppControlGetContext)
 
 typedef struct _SBPP_RETRY_CONTEXT {
+    ULONGLONG Generation;
+    ULONG DelayMs;
     ULONG Tries;
 } SBPP_RETRY_CONTEXT, *PSBPP_RETRY_CONTEXT;
 
@@ -211,6 +219,34 @@ SbppSetAttachTime(VOID)
 /* Bridge core                                                               */
 /* ------------------------------------------------------------------------- */
 
+/* All three tests need the bridge lock. */
+static BOOLEAN
+SbppAttachedLocked(
+    _In_ WDFDEVICE Device,
+    _In_ ULONGLONG Generation)
+{
+    return (g_Bridge.FilterDevice == Device && g_Bridge.Generation == Generation) ? TRUE : FALSE;
+}
+
+static BOOLEAN
+SbppCurrentControlLocked(
+    _In_ WDFDEVICE Device)
+{
+    return (g_Bridge.ControlDevice == Device && g_Bridge.FilterDevice != NULL &&
+            SbppControlGetContext(Device)->Generation == g_Bridge.Generation) ? TRUE : FALSE;
+}
+
+static NTSTATUS
+SbppCheckClientLocked(
+    _In_ WDFDEVICE Device,
+    _In_opt_ WDFFILEOBJECT FileObject)
+{
+    if (!SbppCurrentControlLocked(Device)) {
+        return STATUS_DEVICE_REMOVED;
+    }
+    return (FileObject != NULL && FileObject == g_Bridge.Client) ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+}
+
 /* Hands the pending request to a pended IOCTL_SBPP_WAIT_REQUEST. Lock held. */
 static VOID
 SbppDeliverLocked(VOID)
@@ -222,7 +258,8 @@ SbppDeliverLocked(VOID)
     if (!g_Bridge.PendingValid || g_Bridge.WaitQueue == NULL) {
         return;
     }
-    if (!NT_SUCCESS(WdfIoQueueRetrieveNextRequest(g_Bridge.WaitQueue, &request))) {
+    if (g_Bridge.Client == NULL ||
+        !NT_SUCCESS(WdfIoQueueRetrieveRequestByFileObject(g_Bridge.WaitQueue, g_Bridge.Client, &request))) {
         return; /* the app is busy applying the previous one; it collects this next */
     }
 
@@ -251,7 +288,7 @@ SbppRequestLevelLocked(
     _In_ ULONG Percent)
 {
     g_Bridge.Level = (UCHAR)((Percent > 100) ? 100 : Percent);
-    if (!g_Bridge.ClientConnected) {
+    if (g_Bridge.Client == NULL) {
         return;
     }
     g_Bridge.PendingPercent = g_Bridge.Level;
@@ -262,6 +299,7 @@ SbppRequestLevelLocked(
 
 static VOID
 SbppHandleReport(
+    _In_ WDFDEVICE Device,
     _In_ WDFREQUEST Request)
 {
     SBPP_REPORT *in;
@@ -280,19 +318,25 @@ SbppHandleReport(
         return;
     }
 
-    percent = (in->Percent > 100) ? 100 : in->Percent;
+    /* In v1 all the flag bits except ADJUSTABLE are reserved. */
+    if (in->Percent > 100 || (in->Flags & ~SBPP_REPORT_ADJUSTABLE) != 0) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+    percent = in->Percent;
     applied = in->AppliedSequence;
 
     WdfWaitLockAcquire(g_Bridge.Lock, NULL);
+    status = SbppCheckClientLocked(Device, WdfRequestGetFileObject(Request));
     /* Only once the app has applied every request: otherwise this level is older
        than the one the last caller set, and that caller may be about to read it. */
-    if (applied == g_Bridge.RequestSeq && !g_Bridge.PendingValid) {
+    if (NT_SUCCESS(status) && applied == g_Bridge.RequestSeq && !g_Bridge.PendingValid) {
         g_Bridge.Level = (UCHAR)percent;
         accepted = TRUE;
     }
     WdfWaitLockRelease(g_Bridge.Lock);
 
-    WdfRequestComplete(Request, STATUS_SUCCESS);
+    WdfRequestComplete(Request, status);
     TraceLoggingWrite(g_SbppTrace, "Report",
                       TraceLoggingUInt32(percent, "Percent"),
                       TraceLoggingUInt32(applied, "AppliedSequence"),
@@ -310,18 +354,25 @@ SbppEvtFileCreate(
     WDFREQUEST Request,
     WDFFILEOBJECT FileObject)
 {
-    UNREFERENCED_PARAMETER(Device);
-    UNREFERENCED_PARAMETER(FileObject);
+    NTSTATUS status;
 
     WdfWaitLockAcquire(g_Bridge.Lock, NULL);
-    g_Bridge.ClientConnected = TRUE;
-    g_Bridge.RequestSeq      = 0;     /* the app restarts at 0 on every connect too */
-    g_Bridge.PendingValid    = FALSE;
+    if (!SbppCurrentControlLocked(Device)) {
+        status = STATUS_DEVICE_REMOVED;
+    } else if (FileObject == NULL) {
+        status = STATUS_INVALID_PARAMETER;
+    } else if (g_Bridge.Client != NULL) {
+        status = STATUS_DEVICE_BUSY;
+    } else {
+        g_Bridge.Client       = FileObject;
+        g_Bridge.RequestSeq   = 0;     /* the app restarts at 0 on every connect too */
+        g_Bridge.PendingValid = FALSE;
+        SbppSetStatus(&SbppValClient, 1);
+        TraceLoggingWrite(g_SbppTrace, "AppConnected");
+        status = STATUS_SUCCESS;
+    }
     WdfWaitLockRelease(g_Bridge.Lock);
-
-    TraceLoggingWrite(g_SbppTrace, "AppConnected");
-    SbppSetStatus(&SbppValClient, 1);
-    WdfRequestComplete(Request, STATUS_SUCCESS);
+    WdfRequestComplete(Request, status);
 }
 
 _Use_decl_annotations_
@@ -330,26 +381,25 @@ SbppEvtFileCleanup(
     WDFFILEOBJECT FileObject)
 {
     WDFDEVICE device = WdfFileObjectGetDevice(FileObject);
-    WDFREQUEST request;
+    WDFREQUEST request = NULL;
     BOOLEAN live;
 
-    /* If the monitor went away while the app was connected, the filter cleanup
-       already retired this control device and failed its waits: touch nothing
-       of it, and leave the bridge state to whichever device is current. */
+    /* If the monitor went away, filter cleanup takes care of the wait.
+       Leave the bridge state to whichever device is current. */
     WdfWaitLockAcquire(g_Bridge.Lock, NULL);
-    live = (g_Bridge.ControlDevice == device) ? TRUE : FALSE;
+    live = NT_SUCCESS(SbppCheckClientLocked(device, FileObject)) ? TRUE : FALSE;
     if (live) {
-        g_Bridge.ClientConnected = FALSE;
-        g_Bridge.PendingValid    = FALSE;
+        g_Bridge.Client       = NULL;
+        g_Bridge.PendingValid = FALSE;
+        if (!NT_SUCCESS(WdfIoQueueRetrieveRequestByFileObject(g_Bridge.WaitQueue, FileObject, &request))) {
+            request = NULL;
+        }
+        SbppSetStatus(&SbppValClient, 0);
     }
     WdfWaitLockRelease(g_Bridge.Lock);
 
-    if (live) {
-        PSBPP_CONTROL_CONTEXT ctx = SbppControlGetContext(device);
-        while (NT_SUCCESS(WdfIoQueueRetrieveRequestByFileObject(ctx->WaitQueue, FileObject, &request))) {
-            WdfRequestComplete(request, STATUS_CANCELLED);
-        }
-        SbppSetStatus(&SbppValClient, 0);
+    if (request != NULL) {
+        WdfRequestComplete(request, STATUS_CANCELLED);
     }
     TraceLoggingWrite(g_SbppTrace, "AppDisconnected", TraceLoggingBoolean(live, "CurrentDevice"));
 }
@@ -364,6 +414,7 @@ SbppEvtIoDeviceControl(
     ULONG IoControlCode)
 {
     WDFDEVICE device = WdfIoQueueGetDevice(Queue);
+    ULONG queued;
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(InputBufferLength);
@@ -374,25 +425,31 @@ SbppEvtIoDeviceControl(
             WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
             return;
         }
-        /* A retired control device (its monitor went away): fail at once, so the
-           app reconnects to the current one instead of waiting here forever. */
+        /* File cleanup and retirement take this same lock. Either the wait is
+           on the manual queue before cleanup can drain it, or the check fails
+           and we never forward. The manual queue has no dispatch callback.
+           Count the waits there: KMDF can cancel one without telling us. */
         WdfWaitLockAcquire(g_Bridge.Lock, NULL);
-        status = (g_Bridge.ControlDevice == device) ? STATUS_SUCCESS : STATUS_DEVICE_REMOVED;
-        WdfWaitLockRelease(g_Bridge.Lock);
+        status = SbppCheckClientLocked(device, WdfRequestGetFileObject(Request));
         if (NT_SUCCESS(status)) {
-            status = WdfRequestForwardToIoQueue(Request, SbppControlGetContext(device)->WaitQueue);
+            (VOID)WdfIoQueueGetState(g_Bridge.WaitQueue, &queued, NULL);
+            if (queued != 0) {
+                status = STATUS_DEVICE_BUSY;
+            } else {
+                status = WdfRequestForwardToIoQueue(Request, g_Bridge.WaitQueue);
+                if (NT_SUCCESS(status)) {
+                    SbppDeliverLocked();
+                }
+            }
         }
+        WdfWaitLockRelease(g_Bridge.Lock);
         if (!NT_SUCCESS(status)) {
             WdfRequestComplete(Request, status);
-            return;
         }
-        WdfWaitLockAcquire(g_Bridge.Lock, NULL);
-        SbppDeliverLocked();
-        WdfWaitLockRelease(g_Bridge.Lock);
         return;
 
     case IOCTL_SBPP_REPORT_LEVEL:
-        SbppHandleReport(Request);
+        SbppHandleReport(device, Request);
         return;
 
     default:
@@ -403,7 +460,8 @@ SbppEvtIoDeviceControl(
 
 static NTSTATUS
 SbppCreateControlDevice(
-    _In_ WDFDRIVER Driver)
+    _In_ WDFDEVICE Device,
+    _In_ ULONGLONG Generation)
 {
     /* SYSTEM and Administrators full; the interactive user read/write. */
     static const UNICODE_STRING sddl    = RTL_CONSTANT_STRING(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
@@ -417,7 +475,7 @@ SbppCreateControlDevice(
     WDFQUEUE waitQueue;
     NTSTATUS status;
 
-    init = WdfControlDeviceInitAllocate(Driver, &sddl);
+    init = WdfControlDeviceInitAllocate(WdfDeviceGetDriver(Device), &sddl);
     if (init == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -464,14 +522,20 @@ SbppCreateControlDevice(
         WdfObjectDelete(control);
         return status;
     }
-    SbppControlGetContext(control)->WaitQueue = waitQueue;
+    SbppControlGetContext(control)->Generation = Generation;
 
+    /* The monitor could have gone away while we were creating the device.
+       Keep cleanup from deleting it between publication and the finish call. */
     WdfWaitLockAcquire(g_Bridge.Lock, NULL);
+    if (!SbppAttachedLocked(Device, Generation) || g_Bridge.ControlDevice != NULL) {
+        WdfWaitLockRelease(g_Bridge.Lock);
+        WdfObjectDelete(control);
+        return STATUS_DEVICE_REMOVED;
+    }
     g_Bridge.ControlDevice = control;
     g_Bridge.WaitQueue     = waitQueue;
-    WdfWaitLockRelease(g_Bridge.Lock);
-
     WdfControlFinishInitializing(control);
+    WdfWaitLockRelease(g_Bridge.Lock);
     return STATUS_SUCCESS;
 }
 
@@ -487,41 +551,57 @@ SbppEvtControlRetry(
     BOOLEAN needed;
 
     WdfWaitLockAcquire(g_Bridge.Lock, NULL);
-    needed = (g_Bridge.FilterDevice == device && g_Bridge.ControlDevice == NULL) ? TRUE : FALSE;
+    needed = (SbppAttachedLocked(device, ctx->Generation) && g_Bridge.ControlDevice == NULL) ? TRUE : FALSE;
     WdfWaitLockRelease(g_Bridge.Lock);
     if (!needed) {
         return;
     }
 
     ctx->Tries++;
-    status = SbppCreateControlDevice(WdfDeviceGetDriver(device));
+    status = SbppCreateControlDevice(device, ctx->Generation);
     TraceLoggingWrite(g_SbppTrace, "ControlDeviceRetry",
                       TraceLoggingUInt32(ctx->Tries, "Try"),
+                      TraceLoggingUInt32(ctx->DelayMs, "DelayMs"),
                       TraceLoggingNTStatus(status, "Status"));
-    if (NT_SUCCESS(status) || ctx->Tries >= SBPP_CONTROL_RETRY_LIMIT) {
-        SbppSetStatus(&SbppValCtlStatus, (ULONG)status);
-    } else {
-        (VOID)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(SBPP_CONTROL_RETRY_MS));
+    WdfWaitLockAcquire(g_Bridge.Lock, NULL);
+    if (SbppAttachedLocked(device, ctx->Generation)) {
+        /* Keep repeated failures in the trace, not in the registry. */
+        if (NT_SUCCESS(status)) {
+            SbppSetStatus(&SbppValCtlStatus, (ULONG)status);
+        } else if (g_Bridge.ControlDevice == NULL) {
+            ctx->DelayMs = min(ctx->DelayMs * 2, SBPP_CONTROL_RETRY_MAX_MS);
+            (VOID)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(ctx->DelayMs));
+        }
     }
+    WdfWaitLockRelease(g_Bridge.Lock);
 }
 
 static VOID
 SbppStartControlRetry(
-    _In_ WDFDEVICE Device)
+    _In_ WDFDEVICE Device,
+    _In_ ULONGLONG Generation)
 {
     WDF_TIMER_CONFIG config;
     WDF_OBJECT_ATTRIBUTES attributes;
     WDFTIMER timer;
+    NTSTATUS status;
+    PSBPP_RETRY_CONTEXT ctx;
 
     WDF_TIMER_CONFIG_INIT(&config, SbppEvtControlRetry);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, SBPP_RETRY_CONTEXT);
     attributes.ParentObject   = Device;               /* stopped and deleted with the filter */
     attributes.ExecutionLevel = WdfExecutionLevelPassive;
 
-    if (NT_SUCCESS(WdfTimerCreate(&config, &attributes, &timer))) {
-        SbppRetryGetContext(timer)->Tries = 0;
-        (VOID)WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_MS(SBPP_CONTROL_RETRY_MS));
+    status = WdfTimerCreate(&config, &attributes, &timer);
+    if (!NT_SUCCESS(status)) {
+        TraceLoggingWrite(g_SbppTrace, "ControlRetryTimerFailed", TraceLoggingNTStatus(status, "Status"));
+        return;
     }
+    ctx = SbppRetryGetContext(timer);
+    ctx->Generation = Generation;
+    ctx->DelayMs    = SBPP_CONTROL_RETRY_MS;
+    ctx->Tries      = 0;
+    (VOID)WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_MS(ctx->DelayMs));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -596,6 +676,7 @@ SbppFilterIoctl(
     _In_ size_t InLen,
     _In_ ULONG Code)
 {
+    WDFDEVICE device = WdfIoQueueGetDevice(Queue);
     PUCHAR in = NULL;
     size_t inSize = 0;
     ULONG sig = 0;
@@ -652,11 +733,16 @@ SbppFilterIoctl(
                               TraceLoggingCountedString((PCSTR)&name, 4, "Method"),
                               TraceLoggingHexUInt32(sig, "Signature"));
         }
-        SbppForward(Request, WdfIoQueueGetDevice(Queue));
+        SbppForward(Request, device);
         return;
     }
 
     WdfWaitLockAcquire(g_Bridge.Lock, NULL);
+    if (!SbppAttachedLocked(device, SbppFilterGetContext(device)->Generation)) {
+        WdfWaitLockRelease(g_Bridge.Lock);
+        SbppForward(Request, device);
+        return;
+    }
     if (name == SBPP_ACPI_BCM) {
         SbppRequestLevelLocked(intArg);
     }
@@ -739,20 +825,36 @@ SbppAcpiGpeDecline(
     return STATUS_NOT_SUPPORTED;
 }
 
+/* At DISPATCH_LEVEL the registration stays local to the filter. */
+static VOID
+SbppSetNotifyStatus(
+    _In_ WDFDEVICE Device,
+    _In_ ULONG Value)
+{
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        WdfWaitLockAcquire(g_Bridge.Lock, NULL);
+        if (SbppAttachedLocked(Device, SbppFilterGetContext(Device)->Generation)) {
+            SbppSetStatus(&SbppValNotify, Value);
+        }
+        WdfWaitLockRelease(g_Bridge.Lock);
+    }
+}
+
 static NTSTATUS
 SbppAcpiRegisterNotify(
     _In_ PVOID Context,
     _In_ PDEVICE_NOTIFY_CALLBACK2 NotificationHandler,
     _In_opt_ PVOID NotificationContext)
 {
-    UNREFERENCED_PARAMETER(Context);
+    PSBPP_FILTER_CONTEXT ctx = SbppFilterGetContext((WDFDEVICE)Context);
+
     if (NotificationHandler == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    (VOID)InterlockedExchangePointer((PVOID volatile *)&g_NotifyContext, NotificationContext);
-    (VOID)InterlockedExchangePointer((PVOID volatile *)&g_NotifyHandler, (PVOID)NotificationHandler);
+    (VOID)InterlockedExchangePointer(&ctx->NotifyContext, NotificationContext);
+    (VOID)InterlockedExchangePointer(&ctx->NotifyHandler, (PVOID)NotificationHandler);
     TraceLoggingWrite(g_SbppTrace, "AcpiNotifyRegistered");
-    SbppSetStatus(&SbppValNotify, 1);
+    SbppSetNotifyStatus((WDFDEVICE)Context, 1);
     return STATUS_SUCCESS;
 }
 
@@ -760,11 +862,12 @@ static VOID
 SbppAcpiUnregisterNotify(
     _In_ PVOID Context)
 {
-    UNREFERENCED_PARAMETER(Context);
-    (VOID)InterlockedExchangePointer((PVOID volatile *)&g_NotifyHandler, NULL);
-    (VOID)InterlockedExchangePointer((PVOID volatile *)&g_NotifyContext, NULL);
+    PSBPP_FILTER_CONTEXT ctx = SbppFilterGetContext((WDFDEVICE)Context);
+
+    (VOID)InterlockedExchangePointer(&ctx->NotifyHandler, NULL);
+    (VOID)InterlockedExchangePointer(&ctx->NotifyContext, NULL);
     TraceLoggingWrite(g_SbppTrace, "AcpiNotifyUnregistered");
-    SbppSetStatus(&SbppValNotify, 0);
+    SbppSetNotifyStatus((WDFDEVICE)Context, 0);
 }
 
 static NTSTATUS
@@ -849,36 +952,36 @@ SbppEvtFilterCleanup(
     WDFOBJECT Object)
 {
     WDFDEVICE control = NULL;
-    WDFREQUEST request;
+    WDFDEVICE device = (WDFDEVICE)Object;
+    WDFQUEUE waitQueue = NULL;
 
     if (g_Bridge.Lock == NULL) {
         return;
     }
 
     WdfWaitLockAcquire(g_Bridge.Lock, NULL);
-    if (g_Bridge.FilterDevice == (WDFDEVICE)Object) {
-        /* Deleting a control device does not cancel what is queued on it. Fail the
-           app's pended wait so it sees the disconnect and closes its handle -
-           otherwise the old device, and its name, live on and the next attach
-           cannot create its own. */
-        if (g_Bridge.WaitQueue != NULL) {
-            while (NT_SUCCESS(WdfIoQueueRetrieveNextRequest(g_Bridge.WaitQueue, &request))) {
-                WdfRequestComplete(request, STATUS_DEVICE_REMOVED);
-            }
-        }
-        g_Bridge.FilterDevice    = NULL;
-        control                  = g_Bridge.ControlDevice;
-        g_Bridge.ControlDevice   = NULL;
-        g_Bridge.WaitQueue       = NULL;
-        g_Bridge.PendingValid    = FALSE;
-        g_Bridge.ClientConnected = FALSE;
+    if (SbppAttachedLocked(device, SbppFilterGetContext(device)->Generation)) {
+        /* Retire the whole attachment before letting another monitor in. */
+        control                = g_Bridge.ControlDevice;
+        waitQueue              = g_Bridge.WaitQueue;
+        g_Bridge.FilterDevice  = NULL;
+        g_Bridge.ControlDevice = NULL;
+        g_Bridge.WaitQueue     = NULL;
+        g_Bridge.PendingValid  = FALSE;
+        g_Bridge.Client        = NULL;
+        SbppSetStatus(&SbppValClient, 0);
+        SbppSetStatus(&SbppValNotify, 0);
     }
     WdfWaitLockRelease(g_Bridge.Lock);
 
-    /* The control device holds the driver loaded; it goes with the filter. */
+    /* Device cleanup runs at PASSIVE_LEVEL. Stop the retired queue and cancel
+       the app's wait without holding the lock its callbacks need. The app can
+       then close its handle and let the next attachment take the name. */
+    if (waitQueue != NULL) {
+        WdfIoQueuePurgeSynchronously(waitQueue);
+    }
     if (control != NULL) {
         WdfObjectDelete(control);
-        SbppSetStatus(&SbppValClient, 0);
     }
 }
 
@@ -896,12 +999,14 @@ SbppEvtDeviceAdd(
     NTSTATUS acpiStatus  = STATUS_NOT_SUPPORTED;
     NTSTATUS ctlStatus   = STATUS_NOT_SUPPORTED;
     BOOLEAN first = FALSE;
+    ULONGLONG generation = 0;
 
     PAGED_CODE();
+    UNREFERENCED_PARAMETER(Driver);
 
     WdfFdoInitSetFilter(DeviceInit);
 
-    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, SBPP_FILTER_CONTEXT);
     attributes.EvtCleanupCallback = SbppEvtFilterCleanup;
     attributes.ExecutionLevel     = WdfExecutionLevelPassive;
 
@@ -914,6 +1019,8 @@ SbppEvtDeviceAdd(
     if (g_Bridge.Lock != NULL) {
         WdfWaitLockAcquire(g_Bridge.Lock, NULL);
         if (g_Bridge.FilterDevice == NULL) {
+            generation = ++g_Bridge.Generation;
+            SbppFilterGetContext(device)->Generation = generation;
             g_Bridge.FilterDevice = device;
             first = TRUE;
         }
@@ -929,18 +1036,18 @@ SbppEvtDeviceAdd(
 
         acpiStatus = SbppAddAcpiInterface(device);
 
-        ctlStatus = SbppCreateControlDevice(Driver);
+        SbppSetStatus(&SbppValClient, 0);
+        ctlStatus = SbppCreateControlDevice(device, generation);
+        SbppSetStatus(&SbppValCtlStatus, (ULONG)ctlStatus);
         if (!NT_SUCCESS(ctlStatus)) {
             /* Most likely the previous instance's control device, still held open
                by the app for a moment: retry until its name is free. */
-            SbppStartControlRetry(device);
+            SbppStartControlRetry(device, generation);
         }
 
         SbppSetAttachTime();
         SbppSetStatus(&SbppValQueueStatus, (ULONG)queueStatus);
         SbppSetStatus(&SbppValAcpiIfStatus, (ULONG)acpiStatus);
-        SbppSetStatus(&SbppValCtlStatus, (ULONG)ctlStatus);
-        SbppSetStatus(&SbppValClient, 0);
     }
 
     TraceLoggingWrite(g_SbppTrace, "Attached",
