@@ -47,13 +47,21 @@ public static extern bool UpdateDriverForPlugAndPlayDevicesW(
 '@
 }
 
+function Invoke-SensorUpdate([string]$path) {
+    $reboot = $false
+    $ok = [Sbpp.NewDev]::UpdateDriverForPlugAndPlayDevicesW([IntPtr]::Zero, $AlsHwId, $path, 1, [ref]$reboot)
+    $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    [pscustomobject]@{ Ok = $ok; Error = $err; Reboot = $reboot }
+}
+
 function Install-Forced([string]$InfName) {
     if ($InfName -notmatch '^[\w.-]+\.inf$') { throw 'Invalid INF name.' }
     $path = Join-Path $env:windir "INF\$InfName"
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing $path" }
-    $reboot = $false
-    $ok = [Sbpp.NewDev]::UpdateDriverForPlugAndPlayDevicesW([IntPtr]::Zero, $AlsHwId, $path, 1, [ref]$reboot)
-    $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    $result = Invoke-SensorUpdate $path
+    $ok = $result.Ok
+    $err = $result.Error
+    $reboot = $result.Reboot
     $script:needsReboot = $reboot
     Write-Host "UpdateDriverForPlugAndPlayDevices('$AlsHwId', '$path') -> ok=$ok lastError=$err rebootRequired=$reboot"
     return [bool]$ok

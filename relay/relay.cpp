@@ -50,6 +50,7 @@ extern "C" {
 #include <vector>
 
 #include "sbpp_bridge.h"
+#include "logic.h"
 
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "hid.lib")
@@ -64,6 +65,8 @@ extern "C" {
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 namespace {
+
+using logic::number;
 
 static_assert(sizeof(SBPP_REQUEST) == 16);
 static_assert(sizeof(SBPP_REPORT) == 16);
@@ -105,7 +108,8 @@ constexpr USAGE kUsageBrightness = 0x0010;
 
 /* ---------------------------------------------------------------- logging */
 
-HANDLE g_log = INVALID_HANDLE_VALUE;
+Handle g_log;
+std::mutex g_logLock;
 HANDLE g_out = nullptr;   // stdout when a command was run from a shell
 
 void writeUtf8(HANDLE h, const std::wstring &s) {
@@ -134,7 +138,8 @@ void logLine(const wchar_t *fmt, ...) {
 	swprintf_s(stamp, L"%04u-%02u-%02u %02u:%02u:%02u.%03u  ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
 	           t.wSecond, t.wMilliseconds);
 	std::wstring line = std::wstring(stamp) + msg + L"\r\n";
-	writeUtf8(g_log, line);
+	std::lock_guard lock(g_logLock);
+	writeUtf8(g_log.get(), line);
 	writeUtf8(g_out, line);
 }
 
@@ -163,14 +168,23 @@ std::wstring logPath() {
 }
 
 void openLog() {
+	std::lock_guard lock(g_logLock);
 	std::wstring path = logPath();
 	WIN32_FILE_ATTRIBUTE_DATA info{};
-	if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info) && info.nFileSizeLow > 1024 * 1024) {
+	if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info) &&
+	    (info.nFileSizeHigh || info.nFileSizeLow > 1024 * 1024)) {
+		g_log.reset();
 		std::wstring old = path + L".old";
 		MoveFileExW(path.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
 	}
-	g_log = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-	                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (g_log) return;
+	g_log.reset(CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+	                        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+	if (!g_log) {
+		DWORD error = GetLastError();
+		std::wstring msg = L"sdb-relay: cannot open log " + path + L" (" + std::to_wstring(error) + L")\n";
+		OutputDebugStringW(msg.c_str());
+	}
 }
 
 std::wstring fmt(const wchar_t *f, ...) {
@@ -216,7 +230,10 @@ struct Snapshot {
 };
 Handle g_snapshot;
 DWORD g_sessionId = 0;
-ULONGLONG g_lastRead = 0, g_lastIo = 0;   // worker only
+ULONGLONG g_lastRead = 0;   // worker only
+std::atomic<ULONGLONG> g_lastIo{0};
+std::atomic<DWORD> g_lastError{0};
+constexpr ULONGLONG kFreshMs = 15000;
 
 std::wstring snapshotPath(bool local) {
 	std::wstring dir = dataDir();
@@ -225,8 +242,15 @@ std::wstring snapshotPath(bool local) {
 }
 
 void publish(DWORD error = 0) {
+	// Heartbeats continue in headless mode and while waiting for hardware.
+	static ULONGLONG nextCheck = GetTickCount64() + 3600000;
+	if (GetTickCount64() >= nextCheck) {
+		openLog();
+		nextCheck = GetTickCount64() + 3600000;
+	}
+	if (error) g_lastError = error;
 	if (!g_snapshot) return;
-	Snapshot state{GetTickCount64(), g_lastRead, g_lastIo, g_sessionId, error, SBPP_BRIDGE_VERSION,
+	Snapshot state{GetTickCount64(), g_lastRead, g_lastIo.load(), g_sessionId, error, SBPP_BRIDGE_VERSION,
 	               (Link)g_link.load(), g_level.load(), g_tray.load() ? 1UL : 0UL};
 	DWORD wrote = 0;
 	SetFilePointer(g_snapshot.get(), 0, nullptr, FILE_BEGIN);
@@ -340,16 +364,8 @@ class Panel {
 		return true;
 	}
 
-	// Windows speaks percent; the panel's range is linear, so percent -> raw -> percent is exact.
-	int toPercent(ULONG raw) const {
-		if (max_ <= min_ || raw <= min_) return 0;
-		double p = (double)(raw - min_) * 100.0 / (double)(max_ - min_);
-		return (int)std::lround(std::clamp(p, 0.0, 100.0));
-	}
-	ULONG fromPercent(int pct) const {
-		pct = std::clamp(pct, 0, 100);
-		return min_ + (ULONG)std::llround((double)(max_ - min_) * pct / 100.0);
-	}
+	int toPercent(ULONG raw) const { return logic::toPercent(raw, min_, max_); }
+	ULONG fromPercent(int pct) const { return logic::fromPercent(pct, min_, max_); }
 
   private:
 	bool readBrightness(std::vector<BYTE> &report, ULONG *raw) {
@@ -429,23 +445,12 @@ class Panel {
 //
 // GUID_VIDEO_NORMAL_LEVEL, the "Display brightness" power setting.
 constexpr GUID kPlanBrightness = {0xaded5e82, 0xb909, 0x4619, {0x99, 0x49, 0xf5, 0xd7, 0x1d, 0xac, 0x0b, 0xcb}};
-// How long a plan change waits for the service to act on it before the relay applies it.
-// The service normally follows within 100 ms; a held MX Keys key repeats about every 140 ms.
-constexpr ULONGLONG kPlanGraceMs = 150;
-
 HANDLE g_plan = nullptr;   // auto reset: the plan brightness changed
 struct PlanChange {
 	long pct = -1;
 	ULONGLONG tick = 0;
 	unsigned generation = 0;
 };
-
-// The driver event can win the wait even when the plan callback ran first.
-constexpr bool sameChange(long pct, ULONGLONG tick, long request, ULONGLONG when) {
-	return pct == request && (tick >= when ? tick - when : when - tick) <= kPlanGraceMs;
-}
-static_assert(sameChange(42, 1000, 42, 1150) && sameChange(42, 1150, 42, 1000));
-static_assert(!sameChange(42, 1000, 32, 1010) && !sameChange(42, 1000, 42, 1151));
 
 std::mutex g_planLock;
 PlanChange g_change;
@@ -482,7 +487,7 @@ ULONG CALLBACK onPower(PVOID, ULONG type, PVOID) {
 
 /* ----------------------------------------------------------------- bridge */
 
-// Slider fallback when the relay has no level yet, read through the legacy \\.\LCD device.
+// Windows level for diagnostics, read through the legacy \\.\LCD device.
 int windowsLevel() {
 	constexpr DWORD kIoctlVideoQueryDisplayBrightness = 0x00230498;   // CTL_CODE(FILE_DEVICE_VIDEO, 0x126, ...)
 	HANDLE lcd = CreateFileW(L"\\\\.\\LCD", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -503,7 +508,9 @@ bool sendReport(HANDLE dev, unsigned long applied, int pct) {
 	r.Flags           = SBPP_REPORT_ADJUSTABLE;
 
 	DWORD got = 0;
-	return control(dev, IOCTL_SBPP_REPORT_LEVEL, &r, sizeof(r), nullptr, 0, got);
+	if (control(dev, IOCTL_SBPP_REPORT_LEVEL, &r, sizeof(r), nullptr, 0, got)) return true;
+	g_lastError = GetLastError();
+	return false;
 }
 
 // A completed write is useful for deduplication. Only a read can establish the
@@ -512,7 +519,7 @@ struct Brightness {
 	int level = -1, verified = -1, pending = -1;
 	unsigned resume = 0;
 
-	bool current(int pct) const { return g_watchResume && resume == g_resume.load() && level == pct; }
+	bool current(int pct) const { return logic::current(level, pct, g_watchResume, resume, g_resume.load()); }
 	void invalidate() {
 		level = -1;
 		setLevel(-1);
@@ -550,6 +557,7 @@ void session(HANDLE dev, Brightness &b) {
 	Panel panel;
 	Handle ready(CreateEventW(nullptr, TRUE, FALSE, nullptr));
 	if (!ready) {
+		g_lastError = GetLastError();
 		logLine(L"creating the request event failed (%lu)", GetLastError());
 		return;
 	}
@@ -558,11 +566,11 @@ void session(HANDLE dev, Brightness &b) {
 	SBPP_REQUEST req{};
 	bool waiting = false;
 	ULONG applied = 0;
-	long lastReqPct = -1, planPending = -1;
-	ULONGLONG lastReqTick = 0, planDue = 0, nextHealth = 0;
+	logic::Plan plan;
+	ULONGLONG nextHealth = 0;
 	unsigned seen = latestPlan().generation;
 	auto missing = [&](DWORD error) {
-		planPending = lastReqPct = -1;
+		plan = {};
 		seen = latestPlan().generation;
 		if ((Link)g_link.load() != Link::NoPanel) logLine(L"waiting for the panel");
 		panel.close();
@@ -595,13 +603,11 @@ void session(HANDLE dev, Brightness &b) {
 	};
 	auto onRequest = [&](DWORD got) {
 		if (got != sizeof(req) || req.Version != SBPP_BRIDGE_VERSION || req.Percent > 100 || req.Reserved) {
+			g_lastError = ERROR_INVALID_DATA;
 			logLine(L"invalid bridge request (size %lu, version %lu)", got, req.Version);
 			return false;
 		}
-		lastReqPct = (long)req.Percent;
-		lastReqTick = GetTickCount64();
-		if (planPending >= 0 && sameChange(planPending, planDue - kPlanGraceMs, lastReqPct, lastReqTick))
-			planPending = -1;
+		plan.request((long)req.Percent, GetTickCount64());
 		applied = req.Sequence;
 		return change((int)req.Percent, fmt(L"request %lu", applied).c_str());
 	};
@@ -615,7 +621,9 @@ void session(HANDLE dev, Brightness &b) {
 				continue;
 			}
 			if (GetLastError() != ERROR_IO_PENDING) {
-				logLine(L"the driver ended the session (%lu)", GetLastError());
+				DWORD error = GetLastError();
+				g_lastError = error;
+				logLine(L"the driver ended the session (%lu)", error);
 				break;
 			}
 			waiting = true;
@@ -623,7 +631,7 @@ void session(HANDLE dev, Brightness &b) {
 
 		unsigned planGeneration = latestPlan().generation;
 		ULONGLONG now  = GetTickCount64();
-		ULONGLONG wake = (planPending >= 0) ? planDue : nextHealth;
+		ULONGLONG wake = (plan.pending >= 0) ? plan.due : nextHealth;
 		DWORD     wait = (wake > now) ? (DWORD)(wake - now) : 0;
 		HANDLE    hs[3] = {g_stop, ov.hEvent, g_plan};
 		DWORD     w     = WaitForMultipleObjects(3, hs, FALSE, wait);
@@ -633,7 +641,9 @@ void session(HANDLE dev, Brightness &b) {
 			DWORD got = 0;
 			waiting   = false;
 			if (!GetOverlappedResult(dev, &ov, &got, FALSE)) {
-				logLine(L"the driver ended the session (%lu)", GetLastError());
+				DWORD error = GetLastError();
+				g_lastError = error;
+				logLine(L"the driver ended the session (%lu)", error);
 				break;
 			}
 			if (!onRequest(got)) break;
@@ -644,35 +654,20 @@ void session(HANDLE dev, Brightness &b) {
 			if (generation == seen) continue;
 			seen = generation;
 			if (!panel.isOpen()) continue;
-			// Either event can win the wait. A newer, already satisfied plan
-			// also supersedes an older pending step (including a reversal).
-			if (sameChange(pct, tick, lastReqPct, lastReqTick) &&
-			    (planPending < 0 || lastReqTick >= planDue - kPlanGraceMs)) {
-				planPending = -1;
-				continue;
-			}
-			// A held key changes the plan faster than the grace period, and the service then
-			// acts only on the last value. A newer change means the service has passed over
-			// the pending one, so apply it now: the panel steps with the key instead of
-			// jumping to the final level.
-			if (planPending >= 0 && planPending != pct && !b.current(planPending)) {
+			long skipped = plan.observe(pct, tick);
+			if (plan.pending < 0) continue;
+			if (skipped >= 0 && !b.current(skipped)) {
 				if (g_raw) {
-					logLine(L"raw: plan change to %ld%% was skipped by the service - not applied", planPending);
-				} else {
-					if (!change((int)planPending, L"plan change the service skipped")) break;
-				}
+					logLine(L"raw: plan change to %ld%% was skipped by the service - not applied", skipped);
+				} else if (!change((int)skipped, L"plan change the service skipped")) break;
 			}
-			logLine(L"plan setting now %ld%% (panel %d%%, last request %ld%%)", pct, b.level, lastReqPct);
-			planPending = pct;
-			planDue     = tick + kPlanGraceMs;
+			logLine(L"plan setting now %ld%% (panel %d%%, last request %ld%%)", pct, b.level, plan.last);
 			continue;
 		}
 		if (w != WAIT_TIMEOUT) break;
 
 		now = GetTickCount64();
-		if (planPending >= 0 && now >= planDue) {
-			long pct    = planPending;
-			planPending = -1;
+		if (long pct = plan.expire(now); pct >= 0) {
 			if (g_raw) {
 				if (!b.current(pct)) logLine(L"raw: dropped plan change to %ld%% - not applied", pct);
 			} else if (!b.current(pct) && !change((int)pct, L"plan change the service dropped")) break;
@@ -697,8 +692,8 @@ void session(HANDLE dev, Brightness &b) {
 			int actual = panel.toPercent(raw);
 			// A request may have completed during the read. Leave the events
 			// untouched and let the normal wait consume them in priority order.
-			if (epoch != g_resume.load() || planGeneration != latestPlan().generation ||
-			    WaitForSingleObject(ov.hEvent, 0) == WAIT_OBJECT_0) {
+			if (!logic::acceptRead(epoch, g_resume.load(), planGeneration, latestPlan().generation,
+			                       WaitForSingleObject(ov.hEvent, 0) == WAIT_OBJECT_0)) {
 				b.invalidate();
 				nextHealth = 0;
 				continue;
@@ -743,6 +738,7 @@ void relayLoop() {
 		}
 		saidNoDriver = false;
 
+		// All session exits, including setup failures, clear the published connection.
 		session(dev, b);
 		b.invalidate();
 		setLink(Link::NoDriver);
@@ -779,18 +775,27 @@ bool setWindowsBrightness(int pct) {
 		if (rc == ERROR_SUCCESS) rc = PowerSetActiveScheme(nullptr, scheme);
 		LocalFree(scheme);
 	}
-	if (rc != ERROR_SUCCESS) logLine(L"tray: setting %d%% through the power plan failed (%lu)", pct, rc);
+	if (rc != ERROR_SUCCESS) {
+		g_lastError = rc;
+		logLine(L"tray: setting %d%% through the power plan failed (%lu)", pct, rc);
+	}
 	return rc == ERROR_SUCCESS;
 }
 
 constexpr UINT kIconId = 1;
-enum : UINT { kCmdSlider = 100, kCmdSettings, kCmdLog, kCmdRestart, kCmdQuit };
+enum : UINT { kCmdSlider = 100, kCmdSettings, kCmdCopy, kCmdLog, kCmdRestart, kCmdQuit };
 
 UINT  g_taskbarCreated = 0;   // Explorer restarted: the icon has to be added again
 HICON g_iconLive = nullptr, g_iconWait = nullptr;
 bool  g_restart  = false;
 
-// A small sun, drawn in code. Amber and filled while the relay is connected to the driver; grey and hollow while it waits for the display or driver.
+// The tray thread checks freshness even when no new level arrives.
+bool live() {
+	ULONGLONG io = g_lastIo.load();
+	return (Link)g_link.load() == Link::Connected && io && GetTickCount64() - io <= kFreshMs;
+}
+
+// A small sun, drawn in code.
 HICON makeIcon(int size, bool live) {
 	BITMAPV5HEADER bi{};
 	bi.bV5Size        = sizeof(bi);
@@ -854,6 +859,7 @@ std::wstring statusText() {
 	int lvl = g_level.load();
 	switch ((Link)g_link.load()) {
 	case Link::Connected:
+		if (!live()) return L"waiting for panel I/O";
 		return lvl >= 0 ? fmt(L"%d%% - connected%s", lvl, g_raw ? L" (raw mode)" : L"") : L"connected";
 	case Link::NoPanel: return L"waiting for the Studio Display";
 	case Link::NoDriver: return L"waiting for the brightness driver";
@@ -861,23 +867,31 @@ std::wstring statusText() {
 	}
 }
 
+constexpr UINT_PTR kTrayTimer = 1;
+unsigned g_retries = 0;
+bool g_wasLive = false;
+
 void trayIcon(HWND wnd, DWORD action) {
+	g_wasLive = live();
 	NOTIFYICONDATAW nid{};
 	nid.cbSize           = sizeof(nid);
 	nid.hWnd             = wnd;
 	nid.uID              = kIconId;
 	nid.uFlags           = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
 	nid.uCallbackMessage = kMsgTray;
-	nid.hIcon            = (Link)g_link.load() == Link::Connected ? g_iconLive : g_iconWait;
+	nid.hIcon            = g_wasLive ? g_iconLive : g_iconWait;
 	std::wstring tip     = L"Studio Display brightness\n" + statusText();
 	wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
-	if (!Shell_NotifyIconW(action, &nid) && action == NIM_MODIFY) {
-		trayIcon(wnd, NIM_ADD);   // the icon went away (Explorer restarted before we heard)
+	if (action == NIM_MODIFY && Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+		g_retries = 0;
 		return;
 	}
-	if (action == NIM_ADD) {
+	if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+		g_retries = 0;
 		nid.uVersion = NOTIFYICON_VERSION_4;
 		Shell_NotifyIconW(NIM_SETVERSION, &nid);
+	} else if (++g_retries == 31) {
+		logLine(L"tray: Explorer did not accept the icon after 30 retries");
 	}
 }
 
@@ -895,20 +909,40 @@ struct Slider {
 	HWND      wnd = nullptr, track = nullptr, label = nullptr;
 	HFONT     font = nullptr;
 	int       pending = -1, sent = -1;
-	bool      timer   = false;
+	bool      timer = false, deferred = false;
 	ULONGLONG hiddenAt = 0;
 } g_slider;
 
 void sliderLabel(int pct) { SetWindowTextW(g_slider.label, fmt(L"Studio Display brightness  %d%%", pct).c_str()); }
 
+void refreshSlider() {
+	g_slider.deferred = false;
+	int pct = g_level.load();
+	bool enabled = live() && pct >= 0;
+	EnableWindow(g_slider.track, enabled);
+	if (!enabled) {
+		g_slider.pending = g_slider.sent = -1;
+		SetWindowTextW(g_slider.label, L"Waiting for the display or driver...");
+		return;
+	}
+	if (GetCapture() == g_slider.track || g_slider.pending >= 0) {
+		g_slider.deferred = true;
+		return;
+	}
+	SendMessageW(g_slider.track, TBM_SETPOS, TRUE, pct);
+	sliderLabel(pct);
+	if (g_slider.sent != pct) g_slider.sent = -1;
+}
+
 void sliderFlush() {
 	KillTimer(g_slider.wnd, 1);
 	g_slider.timer = false;
-	if (g_slider.pending >= 0 && g_slider.pending != g_slider.sent) {
-		g_slider.sent = g_slider.pending;
-		setWindowsBrightness(g_slider.pending);
-	}
+	int pct = g_slider.pending;
 	g_slider.pending = -1;
+	if (pct >= 0 && pct != g_slider.sent) {
+		if (live() && setWindowsBrightness(pct)) g_slider.sent = pct;
+		else refreshSlider();
+	}
 }
 
 LRESULT CALLBACK sliderProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -979,19 +1013,43 @@ void showSlider(POINT at) {
 	MoveWindow(g_slider.label, px(14), px(10), w - px(28), px(20), FALSE);
 	MoveWindow(g_slider.track, px(8), px(34), w - px(16), px(32), FALSE);
 
-	int pct = g_level.load();
-	if (pct < 0) pct = windowsLevel();
-	pct = std::clamp(pct, 0, 100);
-	SendMessageW(g_slider.track, TBM_SETPOS, TRUE, pct);
-	sliderLabel(pct);
-	g_slider.pending = -1;
-	g_slider.sent    = pct;
+	g_slider.pending = g_slider.sent = -1;
+	refreshSlider();
 	ShowWindow(g_slider.wnd, SW_SHOW);
 	SetForegroundWindow(g_slider.wnd);
 	SetFocus(g_slider.track);
 }
 
 /* --- the icon's window and menu */
+
+std::wstring versionText() {
+	return fmt(L"sdb-relay 0.5.0, bridge protocol %d, commit %hs", SBPP_BRIDGE_VERSION, STRINGIFY(SDB_COMMIT));
+}
+
+bool copyDiagnostics(HWND wnd) {
+	auto level = [](int pct) -> std::wstring { return pct < 0 ? L"unknown" : fmt(L"%d%%", pct); };
+	ULONGLONG io = g_lastIo.load();
+	std::wstring age = io ? fmt(L"%llu s", (GetTickCount64() - io) / 1000) : L"never";
+	std::wstring text = versionText() + fmt(L"\r\nSession: %lu\r\nLink: %s\r\nPanel: %s\r\nWindows: %s"
+	                                        L"\r\nLast successful panel I/O: %s\r\nLast error: %lu\r\n",
+	                                        g_sessionId, statusText().c_str(), level(g_level.load()).c_str(),
+	                                        level(windowsLevel()).c_str(), age.c_str(), g_lastError.load());
+	size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+	HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, bytes);
+	if (!data) return false;
+	void *dest = GlobalLock(data);
+	if (dest) {
+		memcpy(dest, text.c_str(), bytes);
+		GlobalUnlock(data);
+		if (OpenClipboard(wnd)) {
+			bool copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data);
+			CloseClipboard();
+			if (copied) return true;   // the clipboard owns data
+		}
+	}
+	GlobalFree(data);
+	return false;
+}
 
 void showMenu(HWND wnd, POINT at) {
 	HMENU m = CreatePopupMenu();
@@ -1000,6 +1058,7 @@ void showMenu(HWND wnd, POINT at) {
 	AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
 	AppendMenuW(m, MF_STRING, kCmdSlider, L"&Brightness...");
 	AppendMenuW(m, MF_STRING, kCmdSettings, L"&Display settings");
+	AppendMenuW(m, MF_STRING, kCmdCopy, L"&Copy diagnostics");
 	AppendMenuW(m, MF_STRING, kCmdLog, L"Open &log");
 	AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
 	AppendMenuW(m, MF_STRING, kCmdRestart, L"&Restart relay");
@@ -1012,6 +1071,9 @@ void showMenu(HWND wnd, POINT at) {
 	switch (cmd) {
 	case kCmdSlider: showSlider(at); break;
 	case kCmdSettings: ShellExecuteW(nullptr, L"open", L"ms-settings:display", nullptr, nullptr, SW_SHOWNORMAL); break;
+	case kCmdCopy:
+		if (!copyDiagnostics(wnd)) logLine(L"tray: could not copy diagnostics");
+		break;
 	case kCmdLog: ShellExecuteW(nullptr, L"open", logPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
 	case kCmdRestart:
 		logLine(L"tray: restart");
@@ -1027,12 +1089,22 @@ void showMenu(HWND wnd, POINT at) {
 
 LRESULT CALLBACK trayProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
 	if (g_taskbarCreated && msg == g_taskbarCreated) {
+		g_retries = 0;
 		makeIcons();
 		trayIcon(wnd, NIM_ADD);
 		return 0;
 	}
 	switch (msg) {
-	case kMsgState: trayIcon(wnd, NIM_MODIFY); return 0;
+	case WM_TIMER:
+		if (wp != kTrayTimer) break;
+		if (IsWindowVisible(g_slider.wnd) && (g_slider.deferred || live() != g_wasLive)) refreshSlider();
+		if (g_retries && g_retries <= 30) trayIcon(wnd, NIM_ADD);
+		else if (live() != g_wasLive) trayIcon(wnd, NIM_MODIFY);
+		return 0;
+	case kMsgState:
+		if (IsWindowVisible(g_slider.wnd)) refreshSlider();
+		trayIcon(wnd, NIM_MODIFY);
+		return 0;
 	case kMsgTray: {
 		POINT at{GET_X_LPARAM(wp), GET_Y_LPARAM(wp)};
 		switch (LOWORD(lp)) {
@@ -1088,6 +1160,7 @@ HWND createTray() {
 	ChangeWindowMessageFilterEx(wnd, g_taskbarCreated, MSGFLT_ALLOW, nullptr);
 	makeIcons();
 	g_tray.store(wnd);
+	if (!SetTimer(wnd, kTrayTimer, 1000, nullptr)) logLine(L"tray: timer failed (%lu)", GetLastError());
 	trayIcon(wnd, NIM_ADD);
 	return wnd;
 }
@@ -1170,7 +1243,6 @@ int run(bool tray) {
 		return Failed;
 	}
 	openLog();
-	Handle log(g_log);
 	if (local) logLine(L"Global relay objects failed (%lu); falling back to Local", globalError);
 	if (err == ERROR_ALREADY_EXISTS) {
 		logLine(L"refusing to reuse a pre-existing stop event (possibly already signalled)");
@@ -1252,8 +1324,7 @@ int run(bool tray) {
 	g_snapshot.reset();
 	stop.reset();
 	plan.reset();
-	log.reset();
-	g_log = INVALID_HANDLE_VALUE;
+	g_log.reset();
 	mutex.reset();
 
 	if (g_restart) {
@@ -1299,7 +1370,7 @@ int status(bool json) {
 	wchar_t target[512];
 	DWORD bridge = QueryDosDeviceW(L"SbppBridge", target, _countof(target)) ? ERROR_SUCCESS : GetLastError();
 	ULONGLONG now = GetTickCount64();
-	bool fresh = !state && now - s.tick <= 15000;
+	bool fresh = !state && now - s.tick <= kFreshMs;
 	int result = 0;
 	if (state == ERROR_ACCESS_DENIED || reg == ERROR_ACCESS_DENIED || bridge == ERROR_ACCESS_DENIED ||
 	    (fresh && s.error == ERROR_ACCESS_DENIED)) result = Denied;
@@ -1308,7 +1379,7 @@ int status(bool json) {
 	else if (!fresh) result = Stale;
 	else if (s.link == Link::NoPanel || s.link == Link::Starting) result = NoPanel;
 	else if (bridge || reg || !client || s.link != Link::Connected) result = NoDriver;
-	else if (!s.io || now - s.io > 15000) result = Stale;
+	else if (!s.io || now - s.io > kFreshMs) result = Stale;
 
 	std::wstring relay, driver, panel;
 	if (!err || err == ERROR_FILE_NOT_FOUND) relay = fmt(L"\"running\":%s", boolean(!err));
@@ -1405,24 +1476,6 @@ int stopRelay(int seconds) {
 	}
 }
 
-constexpr bool number(const wchar_t *s, int limit, int &n) {
-	if (!*s) return false;
-	n = 0;
-	for (; *s; ++s) {
-		if (*s < L'0' || *s > L'9') return false;
-		n = n * 10 + (*s - L'0');
-		if (n > limit) return false;
-	}
-	return true;
-}
-
-static_assert([] {
-	int n = 0;
-	return number(L"0", 100, n) && n == 0 && number(L"100", 100, n) && n == 100 &&
-	       !number(L"101", 100, n) && !number(L"-1", 100, n) && !number(L"nonsense", 100, n) &&
-	       !number(L"", 100, n) && !number(L"1%", 100, n) && !number(L"4294967296", 300, n);
-}());
-
 int usage() {
 	print(L"usage: sdb-relay [run [--raw] [--no-tray] | status [--json] | set <0..100> | stop [--wait [1..300]] | version | --help]");
 	print(L"No arguments starts the tray relay. Stop waits in seconds (default 10 with --wait).");
@@ -1440,7 +1493,7 @@ int command(int argc, LPWSTR *argv) {
 		return 0;
 	}
 	if (cmd == L"version" && argc == 2) {
-		print(L"sdb-relay 0.5.0, bridge protocol %d, commit %hs", SBPP_BRIDGE_VERSION, STRINGIFY(SDB_COMMIT));
+		print(L"%s", versionText().c_str());
 		return 0;
 	}
 	if (cmd == L"run") {

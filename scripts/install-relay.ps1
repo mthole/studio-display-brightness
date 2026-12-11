@@ -11,6 +11,15 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\common.ps1"
+
+function Get-VerifiedRelayVersion([string]$stage, [string]$hash) {
+    $version = Get-RelayVersion $stage
+    if ($version -lt [version]'0.5' -or (Get-FileHash -LiteralPath $stage).Hash -ne $hash) {
+        throw 'Staged relay failed version or hash verification.'
+    }
+    return $version
+}
+
 Assert-Unpackaged
 Show-StartupConflicts
 
@@ -41,10 +50,7 @@ $replaced = $loginChanged = $stopping = $false
 New-Item -ItemType Directory -Force -Path $install | Out-Null
 try {
     Copy-Item -LiteralPath $built -Destination $stage
-    $version = Get-RelayVersion $stage
-    if ($version -lt [version]'0.5' -or (Get-FileHash -LiteralPath $stage).Hash -ne $hash) {
-        throw 'Staged relay failed version or hash verification.'
-    }
+    $version = Get-VerifiedRelayVersion $stage $hash
     Write-Host "$exe  $oldVersion -> $version"
     $stopping = $true
     Stop-InstalledRelay

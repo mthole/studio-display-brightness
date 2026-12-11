@@ -35,7 +35,7 @@ filter sits **below** monitor.sys and answers them:
 | Method | Answer |
 |---|---|
 | `_BCL` | 103 integers: AC default 100, DC default 100, then 0..100 |
-| `_BQC` | the level the relay last reported |
+| `_BQC` | cached Windows level, updated on request and by matching relay reports |
 | `_BCM(n)` | handed to the relay; succeeds once queued |
 | anything else | passed down untouched |
 
@@ -94,14 +94,28 @@ Settings / Quick Settings          Logi Options+, scripts      legacy \\.\LCD
   wait or report. It can have one wait outstanding. A second gets `STATUS_DEVICE_BUSY`.
   Protocol v1 reports accept 0..100 percent and only the `SBPP_REPORT_ADJUSTABLE` flag
   bit. The driver sets the request's reserved field to zero.
-- **Fail open.** If any part of the setup fails, the filter stays attached as a pure
-  pass-through. It never fails the monitor devnode.
+- **Partial setup.** The I/O queue, ACPI interface and bridge device can succeed or
+  fail independently. The filter tries to leave the monitor usable. Check all three
+  setup results in `driver-status.ps1` even when the monitor starts.
 - **One display.** The first matching monitor is bridged; a second Studio Display stays
   pass-through.
 
 The kernel side has no HID code at all. The relay owns the HID device, and does the
 matching the driver cannot: the monitor devnode and the display's USB interfaces sit in
 different PnP containers.
+
+### Reading status
+
+`.\driver\driver-status.ps1` shows the active device stack, setup results and
+Windows' `CurrentBrightness`. The driver caches a requested level immediately,
+so this value can move before any USB write, even with no relay. A matching
+relay report can update the cache once the request has been handled.
+
+`sdb-relay status --json` shows `panel.brightness` from the relay's last successful
+write or read. A successful write can precede physical confirmation. Check
+`lastSuccessfulReadSecondsAgo` for read freshness and `lastSuccessfulIoSecondsAgo`
+for either kind of I/O. The snapshot has no separate last-read percentage.
+Look for `panel reads` in the relay log for changed levels confirmed by readback.
 
 ### Who can use the bridge
 
@@ -154,7 +168,7 @@ Earlier, with Studio Brightness++ as the client:
   slider worked without a manual restart of DES.
 
 Not yet tested: other Apple displays, PCs with a built-in display, and the relay across
-a monitor reconnect, sleep or a reboot.
+a monitor reconnect or sleep on 0.5.0.
 
 ## Standalone recovery over SSH
 

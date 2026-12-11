@@ -18,15 +18,30 @@ jobs:
   package:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - uses: microsoft/setup-msbuild@v3
+      - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
 
-      - uses: NuGet/setup-nuget@v3
+      - uses: NuGet/setup-nuget@12c57947e9458a5b976961b08ea0706a17dd71ae # v3
 
       - name: Build the relay
         shell: pwsh
         run: ./build.ps1
+
+      - name: Build and run native tests
+        shell: pwsh
+        run: |
+          ./tests/build-tests.ps1
+          ./bin/relay-tests.exe
+
+      - name: Run installer tests
+        shell: pwsh
+        run: |
+          if (-not (Get-Module -ListAvailable Pester | Where-Object { $_.Version.Major -eq 5 })) {
+            Install-Module Pester -MinimumVersion 5.0 -MaximumVersion 5.99.99 -Scope CurrentUser -Force -SkipPublisherCheck
+          }
+          Import-Module Pester -MinimumVersion 5.0 -MaximumVersion 5.99.99
+          Invoke-Pester -Path ./tests -CI
 
       - name: Build the driver (kit from NuGet, unsigned)
         shell: pwsh
@@ -38,18 +53,21 @@ jobs:
           ./tools/make-release.ps1 -SkipBuild
           $zip = Get-ChildItem dist -Filter '*.zip' | Select-Object -First 1
           $hash = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash
+          if ((Get-Content dist/SHA256SUMS.txt) -ne "$hash  $($zip.Name)") { throw 'Package checksum mismatch.' }
           "### Release package`n`n``$($zip.Name)`` $($zip.Length) bytes`n`nSHA-256 ``$hash```n`nBuilt from $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
 
       - name: Keep the build log if the driver build failed
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: msbuild-log
           path: driver/out/msbuild-nuget.log
           if-no-files-found: ignore
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: studio-display-brightness
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
           if-no-files-found: error

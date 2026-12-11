@@ -40,14 +40,12 @@ Settings / Quick Settings sliders    automatic brightness    Logi Options+, scri
 - **The driver** (`driver/`) is a small kernel filter under Windows' monitor driver. It has
   no USB code. It hands each "set this level" to the relay and remembers the level for when
   Windows asks. Design notes: [driver/README.md](driver/README.md).
-- **The relay** (`relay/`) is a background program whose only window is a notification-area
-  icon: an amber sun while it is connected to the driver, grey and hollow while it waits for
-  the display or the driver, and no icon when it isn't running. Left-click opens a
-  brightness slider (it sets the level through Windows' power plan, so Windows stays the
-  owner); right-click has the current level, Display settings, Open log, Restart relay and
-  Quit relay. `sdb-relay run --no-tray` runs without it. It writes each level to
-  the panel, reports back what it applied, and never decides a level itself. It also
-  applies the key presses that Windows drops (see below).
+- **The relay** (`relay/`) writes each level to the panel, reports it back and
+  applies key presses Windows drops. Its tray icon is an amber sun when connected
+  with successful panel I/O in the last 15 seconds. A grey sun means it is waiting.
+  Left-click for a brightness slider that follows Windows and writes through the
+  power plan. Right-click for Display settings, Copy diagnostics, Open log,
+  Restart relay and Quit relay.
 
 ### The key presses Windows drops
 
@@ -75,8 +73,8 @@ changes every time. The relay watches that setting and applies what the service 
 
 Read [What it costs](#what-it-costs) first.
 
-Use a normal, unpackaged shell. MSIX apps can redirect the login entry and
-AppData. Over SSH or with `-NoStart`, start the relay from the desktop using
+**Use an unpackaged PowerShell window.** The installer rejects packaged (MSIX)
+shells because they can redirect the login entry and AppData. Over SSH or with `-NoStart`, start the relay from the desktop using
 the command printed by the installer, or sign in again. With the display
 disconnected, the driver is staged and the relay waits for it.
 
@@ -128,7 +126,44 @@ The slider should now be in Settings and Quick Settings, and move the panel.
 
 For a relay-only upgrade, build the relay or extract a new package and run
 `.\scripts\install-relay.ps1 -Upgrade` from its root. It keeps the previous
-binary as `sdb-relay.prev.exe` and preserves the login policy.
+binary as `sdb-relay.prev.exe` and preserves the login policy. Run it from
+desktop PowerShell for an immediate restart. Add `-NoStart` to install without
+launching the relay. This also works with a fresh `scripts\install-relay.ps1`
+install and leaves login startup enabled unless you specify `-NoAutostart`.
+
+### Relay commands
+
+Run these from the folder containing `sdb-relay.exe`, normally
+`%LOCALAPPDATA%\Programs\StudioDisplayBrightness`. Piping output to `Out-String`
+lets PowerShell wait for this windowless program and capture its output.
+
+| Command | Effect |
+|---|---|
+| `.\sdb-relay.exe` | Start with the tray icon. |
+| `.\sdb-relay.exe run --no-tray` | Supported background mode without an icon. Can be combined with `--raw`. |
+| `.\sdb-relay.exe status` | Read the heartbeat and driver state without opening the panel or bridge. |
+| `.\sdb-relay.exe status --json` | Same check in JSON. Unknown fields may be omitted. |
+| `.\sdb-relay.exe version` | Show relay version, bridge protocol and build commit. |
+| `.\sdb-relay.exe stop --wait 20` | Request shutdown and wait up to 20 seconds. `--wait` alone defaults to 10 seconds (range 1–300). Plain `stop` only signals. |
+
+```powershell
+$json = .\sdb-relay.exe status --json | Out-String
+$code = $LASTEXITCODE
+$json | ConvertFrom-Json
+```
+
+| Exit | Meaning |
+|---|---|
+| 0 | Success or healthy |
+| 1 | General failure |
+| 2 | Invalid arguments |
+| 3 | Relay not running |
+| 4 | Starting or waiting for the panel |
+| 5 | Driver unavailable or disconnected |
+| 6 | Access denied |
+| 7 | Missing or stale heartbeat, stale panel I/O, or shutdown timeout |
+
+See [Troubleshooting](TROUBLESHOOTING.md) and the [0.5.0 upgrade notes](CHANGELOG.md).
 
 ### Automatic brightness
 
@@ -181,8 +216,8 @@ pwsh -File scripts\uninstall-relay.ps1
   start while it is on.
 - **A certificate you have to trust.** The installer adds the test certificate to the
   machine's trusted root and trusted publisher stores. `-RemoveCertificate` takes it out.
-- **Kernel code.** A bug in a kernel driver crashes the PC. The driver is about 950 lines
-  and is written to fall back to doing nothing if any part of its setup fails.
+- **Kernel code.** A bug in a kernel driver crashes the PC. Parts of brightness support
+  can fail independently even if the monitor starts.
 - **The relay must be running.** Without it the slider moves and the panel doesn't.
 - **Windows now manages the display.** It dims it after the power plan's idle timeout and
   sets the brightness again on wake, as it would for a laptop screen.
@@ -190,6 +225,26 @@ pwsh -File scripts\uninstall-relay.ps1
 A driver signed by Microsoft would remove the first three. That needs an
 extended-validation code-signing certificate and a company account in Microsoft's
 hardware developer program, and has not been done.
+
+## Offline tests and packaging
+
+With the Visual Studio C++ tools and Pester 5 already installed, run from the checkout
+in PowerShell 7. The tests use no hardware and make no installation changes.
+
+```powershell
+.\tests\build-tests.ps1
+.\bin\relay-tests.exe
+Import-Module Pester -MinimumVersion 5.0 -MaximumVersion 5.99.99
+Invoke-Pester -Path .\tests -CI
+```
+
+Keep [hardware acceptance](tests/hardware-acceptance.md) separate from CI.
+`tools\make-release.ps1` writes `dist\SHA256SUMS.txt` alongside the zip.
+The package's `manifest.json` records product, relay, driver and bridge protocol
+versions and the packaging commit (`unknown` without Git metadata). With `-SkipBuild`,
+use binaries built from that checkout. The product version uses the INF's `DriverVer`
+with one trailing `.0` removed. If that differs from the executable's `FileVersion`,
+the relay version takes precedence for both manifest and zip name.
 
 ## Tested on
 
@@ -203,9 +258,10 @@ Logi Options+.
 - Uninstalling and installing with the 0.4.0 release package, built by GitHub Actions.
 - An earlier build of the driver has been through reboots, with Studio Brightness++ as its
   client.
+- A clean reboot and login on December 10 with the earlier relay.
 
-Not tested: any other display model, more than one Studio Display, a laptop, the 0.4.0
-build or the relay across sleep or a reboot, a PC with no signing certificate from an
+Still to test are 0.5.0 hardware acceptance, other display models, more than one Studio
+Display, a laptop, sleep and resume, a PC with no signing certificate from an
 earlier install, keyboards that send standard brightness keys, and
 `light-sensor.ps1 -Action Revert`.
 

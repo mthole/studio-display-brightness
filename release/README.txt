@@ -29,7 +29,9 @@ certificate from anyone else is added to your PC.
 Use an unpackaged shell. Over SSH or with -NoStart, sign in again or use
 the printed command in desktop PowerShell. A disconnected display can be
 plugged in later. For just the relay, run .\scripts\install-relay.ps1 -Upgrade
-from PowerShell in the extracted directory.
+from desktop PowerShell in the extracted directory. The 0.5.0 relay adds a
+tray icon compared with the original 0.4.0 release. Left-click for brightness
+or right-click for Copy diagnostics and Open log.
 
 Uninstall
 ---------
@@ -50,6 +52,7 @@ PowerShell:   .\scripts\light-sensor.ps1 -Action Switch
 What is in here
 ---------------
 install.cmd, uninstall.cmd     start here
+manifest.json                  component versions and packaging commit
 install.ps1, uninstall.ps1     what they run; read them first if you like
 bin\sdb-relay.exe              the relay: writes each brightness level to the display
 driver\package\                the driver, unsigned, as built from the source
