@@ -5,6 +5,20 @@ For relay commands, use the installed `sdb-relay.exe` in
 **Copy diagnostics** or **Open log**. The log is
 `%LOCALAPPDATA%\StudioDisplayBrightness\relay.log`.
 
+From PowerShell, pipe every relay command to `Out-String`, e.g.
+`& "$env:LOCALAPPDATA\Programs\StudioDisplayBrightness\sdb-relay.exe" status --json | Out-String`.
+The relay is a windowless program: without the pipe PowerShell neither waits for it
+nor sets `$LASTEXITCODE`, and a `stop --wait` returns before the relay has exited.
+See [Relay commands](README.md#relay-commands).
+
+## "File in use" when replacing sdb-relay.exe
+
+The relay was still running. `stop --wait` without `| Out-String` returns at once in
+PowerShell, so the next command runs while the relay is still shutting down. Run
+`... stop --wait | Out-String` first, check `$LASTEXITCODE` is 0 or 3 (not running),
+then replace the file and start it with `Start-Process`. `scripts\install-relay.ps1
+-Upgrade` does all of this for you.
+
 ## No brightness slider
 
 Run `.\driver\driver-status.ps1` from the checkout or extracted package.

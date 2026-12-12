@@ -134,22 +134,34 @@ install and leaves login startup enabled unless you specify `-NoAutostart`.
 ### Relay commands
 
 Run these from the folder containing `sdb-relay.exe`, normally
-`%LOCALAPPDATA%\Programs\StudioDisplayBrightness`. Piping output to `Out-String`
-lets PowerShell wait for this windowless program and capture its output.
+`%LOCALAPPDATA%\Programs\StudioDisplayBrightness`.
+
+**PowerShell does not wait for this program unless you pipe its output.** It is a
+windowless (GUI-subsystem) executable, so `.\sdb-relay.exe stop --wait` on its own
+returns at once, while the relay is still shutting down: a `Copy-Item` over the exe
+on the next line then fails with "file in use", and `$LASTEXITCODE` is not set. End
+every command you want to finish first with `| Out-String`, as below, or use
+`Start-Process -Wait -PassThru -NoNewWindow`. To start the relay, use `Start-Process`.
 
 | Command | Effect |
 |---|---|
-| `.\sdb-relay.exe` | Start with the tray icon. |
-| `.\sdb-relay.exe run --no-tray` | Supported background mode without an icon. Can be combined with `--raw`. |
-| `.\sdb-relay.exe status` | Read the heartbeat and driver state without opening the panel or bridge. |
-| `.\sdb-relay.exe status --json` | Same check in JSON. Unknown fields may be omitted. |
-| `.\sdb-relay.exe version` | Show relay version, bridge protocol and build commit. |
-| `.\sdb-relay.exe stop --wait 20` | Request shutdown and wait up to 20 seconds. `--wait` alone defaults to 10 seconds (range 1–300). Plain `stop` only signals. |
+| `Start-Process .\sdb-relay.exe` | Start with the tray icon. |
+| `Start-Process .\sdb-relay.exe 'run --no-tray'` | Supported background mode without an icon. Can be combined with `--raw`. |
+| `.\sdb-relay.exe status \| Out-String` | Read the heartbeat and driver state without opening the panel or bridge. |
+| `.\sdb-relay.exe status --json \| Out-String` | Same check in JSON. Unknown fields may be omitted. |
+| `.\sdb-relay.exe version \| Out-String` | Show relay version, bridge protocol and build commit. |
+| `.\sdb-relay.exe stop --wait 20 \| Out-String` | Request shutdown and wait up to 20 seconds. `--wait` alone defaults to 10 seconds (range 1–300). Plain `stop` only signals. |
 
 ```powershell
 $json = .\sdb-relay.exe status --json | Out-String
 $code = $LASTEXITCODE
 $json | ConvertFrom-Json
+
+# Swap the exe: stop, and only then replace and start it again.
+.\sdb-relay.exe stop --wait | Out-String
+if ($LASTEXITCODE -notin 0, 3) { throw "relay did not stop ($LASTEXITCODE)" }
+Copy-Item .\sdb-relay.prev.exe .\sdb-relay.exe -Force
+Start-Process .\sdb-relay.exe
 ```
 
 | Exit | Meaning |
